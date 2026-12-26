@@ -6,6 +6,10 @@ namespace LeagueVfxViewer.Source2;
 public sealed record Emission(int Burst, float Rate, float Delay, float Duration, float Lifespan)
 {
     public bool Persistent { get; init; }
+    public float Restart { get; init; }
+    public string? ParentEvent { get; init; }
+    public int ParentCapacity { get; init; } = 1;
+    public IReadOnlyList<string> Children { get; init; } = [];
     public float Period { get; init; }
     public float MaxLifespan { get; init; } = Lifespan;
     public IReadOnlyList<(float Time, float Scale)> LifetimeSeconds { get; init; } = [];
@@ -13,7 +17,7 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
 
     public Emission Stretch(float factor) => factor == 1 ? this : this with
     {
-        Period = Period * factor, Rate = Rate / factor, Delay = Delay * factor, Duration = Duration * factor,
+        Restart = Restart * factor, Period = Period * factor, Rate = Rate / factor, Delay = Delay * factor, Duration = Duration * factor,
         Lifespan = Lifespan * factor, MaxLifespan = MaxLifespan * factor,
         LifetimeSeconds = LifetimeSeconds.Select(k => (k.Time * factor, k.Scale * factor)).ToArray(),
         // With a time curve the distribution holds dimensionless multipliers.
@@ -71,16 +75,25 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
                 m_flDepthSortBias = {{bias:0.##}}
             """) : "";
         var lifetime = LifetimeInitializers();
-        var fields = sprite?.Fields(lifetime, decay) ?? (lifetime.Length == 0 ? "" : $"m_Initializers = [ {lifetime} ]\n    ") +
-            $$"""m_Operators = [ { _class = "{{decay}}" } ]""";
+        var restart = Restart > 0 ? $$"""
+            , { _class = "C_OP_RestartAfterDuration" m_flDurationMin = {{Number(Restart)}} m_flDurationMax = {{Number(Restart)}} m_bOnlyChildren = false }
+            """ : "";
+        var fields = sprite?.Fields(lifetime, decay, restart, ParentEvent) ?? (lifetime.Length == 0 ? "" : $"m_Initializers = [ {lifetime} ]\n    ") +
+            $$"""m_Operators = [ { _class = "{{decay}}" }{{restart}} ]""";
+        var children = Children.Count == 0 ? "" : "\n    m_Children = [ " +
+            string.Join(",\n        ", Children.Select(path => $$"""{ m_ChildRef = resource:"{{path}}" }""")) + " ]";
+        var parent = ParentEvent == null ? "" : $$"""
+            m_flInitFromKilledParentParticles = {{Burst}} m_nEventType = "{{ParentEvent}}"
+            """;
         var sources = new List<string>();
         var liveTime = Period == 0 && Duration > 0 ? Math.Min(Duration, MaxLifespan) : MaxLifespan;
-        var capacity = Math.Clamp(Burst + Math.Ceiling((double)Rate * liveTime) + 1, 1, 65535);
+        var capacity = Math.Clamp((double)Burst * ParentCapacity + Math.Ceiling((double)Rate * liveTime) + 1, 1, 65535);
         if (Burst > 0)
             sources.Add($$"""
                 {
                     _class = "C_OP_InstantaneousEmitter"
                     m_nParticlesToEmit = {{Burst.ToString(CultureInfo.InvariantCulture)}}
+                    {{parent}}
                     m_flStartTime = {{Number(Delay)}}
                 }
                 """);
@@ -106,7 +119,7 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
             {{Header}}
             {
                 _class = "CParticleSystemDefinition"
-                m_nBehaviorVersion = 12{{sort}}
+                m_nBehaviorVersion = 12{{sort}}{{children}}
                 m_nMaxParticles = {{capacity.ToString(CultureInfo.InvariantCulture)}}
                 m_flConstantLifespan = {{(Persistent ? "1000000000" : Number(Lifespan))}}
                 m_Emitters = [

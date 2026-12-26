@@ -11,6 +11,7 @@ public sealed record SpawnDistribution(SpawnGeometry Geometry, Vector3 PositionM
 {
     // Source axes in degrees: X roll, Y pitch, Z yaw.
     public (Vector3 Min, Vector3 Max)? RingAngles { get; init; }
+    public bool FromLiveParent { get; init; }
     public int ParticlesPerOrbit { get; init; }
     public float ConeAngle { get; init; }
     public bool WorldAxes { get; init; }
@@ -70,7 +71,7 @@ public sealed record SpawnDistribution(SpawnGeometry Geometry, Vector3 PositionM
     private bool PlanarBurst(bool flatRing) => RingAngles == null && Geometry == SpawnGeometry.Ring && (flatRing ||
         (RadiusMin == 0 && RadiusMax == 0 && (SpeedMin != 0 || SpeedMax != 0)));
 
-    internal string Initializers(bool flatRing = false, bool local = false)
+    internal string Initializers(bool flatRing = false, bool local = false, string? parentEvent = null)
     {
         static string V(Vector3 v) => FormattableString.Invariant($"[ {v.X:R}, {v.Y:R}, {v.Z:R} ]");
         var parts = new List<string>();
@@ -141,6 +142,15 @@ public sealed record SpawnDistribution(SpawnGeometry Geometry, Vector3 PositionM
                     """));
                 break;
             default:
+                if (FromLiveParent || parentEvent != null)
+                {
+                    parts.Add(FromLiveParent
+                        ? """{ _class = "C_INIT_CreateFromParentParticles" m_flVelocityScale = 0 m_bRandomDistribution = false m_bSubFrame = true }"""
+                        : $$"""{ _class = "C_INIT_InitFromParentKilled" m_nAttributeToCopy = 0 m_nEventType = "{{parentEvent}}" }""");
+                    if (PositionMin != Vector3.Zero || PositionMax != Vector3.Zero)
+                        parts.Add($$"""{ _class = "C_INIT_PositionOffset" m_OffsetMin = {{V(PositionMin)}} m_OffsetMax = {{V(PositionMax)}} }""");
+                    break;
+                }
                 var frame = local ? " m_bLocalSpace = true m_nControlPointNumber = 0" :
                     WorldAxes ? " m_bLocalSpace = false m_nControlPointNumber = 0" : "";
                 parts.Add($$"""{ _class = "C_INIT_CreateWithinBox" m_vecMin = {{V(PositionMin)}} m_vecMax = {{V(PositionMax)}}{{frame}} }""");

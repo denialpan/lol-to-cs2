@@ -38,20 +38,22 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
           Burst count, delay -> C_OP_InstantaneousEmitter (particle count, start time)
           Persistent singles -> one burst with C_OP_EndCapDecay
           Periodic continuous rate -> oscillating emitter strength
-          Fully bound camera sprites -> C_OP_PositionLock on CP0, RGB curves and optional aspect sheet
+          Bound particles -> CP0 position lock, constant weight or release window
           Rate, duration -> C_OP_ContinuousEmitter (emit rate, emission duration)
           Lifetime -> constant lifespan or C_INIT_InitFloat field 1
           Birth scale -> constant radius or C_INIT_InitFloat field 3
           Scale and opacity curves -> C_OP_SetFloat fields 3 and 7
           SCB mesh -> VMDL when enabled and supported, otherwise sprite projection where available
           Box, ring and sphere -> native placement and launch initializers
-          Acceleration and drag -> C_OP_BasicMovement (combined gravity, one drag value)
+          Acceleration and drag -> BasicMovement with per-axis forces where available
           Sprite orientation -> C_OP_RenderSprites (orientation type and roll)
           Stationary hemisphere and nonlinear-angle rays -> randomized length, independent base offset and RGB curves
           Rays and pitched streaks -> C_OP_RenderTrails (anchor, length, forward shift)
           Render pass -> stable child order, CP0 sort origin and depth sort bias
           Material animation -> native UV controls or sampled texture sheets
-          Child graph -> simultaneous child systems without per-particle triggers
+          Trails -> ropes or origin-anchored trail. Beams -> CP0 to supplied CP1 target
+          Child graph -> spawn/death events for bursts and live parent positions for continuous trails
+          Repeating bursts -> layer restart. RGB -> normalized age curves
         """;
 
     public static string FieldName(uint hash) => FieldNames.GetValueOrDefault(hash) ?? $"0x{hash:x8}";
@@ -79,7 +81,16 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
             reasons.Add(reason);
         }
         if (e.Children.Length > 0)
-            Flag(e.EmitOnDeath ? "Death trigger lost" : "Per-particle birth trigger lost", PortStatus.Missing);
+        {
+            var eligible = timing != null && ParticleExport.CertainTrigger(e) && e.Children.All(c =>
+                c.System != null && c.System.Emitters.Where(child => !child.Disabled).All(child =>
+                    Source2Analysis.Schedule(child, out _) is {} t && (ParticleExport.CanReceiveEvent(child, t) ||
+                        ParticleExport.CanScheduleDelayedBirth(e, timing, child, t) ||
+                        ParticleExport.CanFollowParent(e, timing, child, t))));
+            if (eligible) Flag("Parent event, scheduled birth or live parent sampling (graph checked during export)");
+            else Flag(e.EmitOnDeath ? "Death trigger lost or unresolved" : "Per-particle birth trigger lost or unresolved", PortStatus.Missing);
+        }
+        if (timing is { Restart: > 0 }) Flag("Repeating layer restart may truncate overlapping lifetimes");
         if (e.Primitive == ParticlePrimitive.NonRenderable)
             return new(reasons.Count == 0 ? PortStatus.Control : status, "None", reasons.ToArray());
         if (e.IsDistortion)
@@ -92,12 +103,13 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
             else Flag("Distortion omitted", PortStatus.Skipped);
         }
         if (timing == null) Flag(problem, PortStatus.Skipped);
+        if (e.SingleGroundPulse) Flag("Short travelling ground layer mapped to one pulse at onset");
         var type = SourceType(e);
         var native = exportModels && exportTextures && ScbModel.Supports(e);
         if (native)
         {
-            if (ScbModel.NeedsAtlas(e.Material)) Flag("VMDL material animation sampled into 32 UV frames");
-            if (e.BirthScale.Probabilities.Count > 0) Flag("Mesh birth size sampled at the median per axis");
+            if (ScbModel.NeedsAtlas(e)) Flag("VMDL material animation sampled into 32 UV frames");
+            if (e.BirthScale.Keys.Count == 0 && e.BirthScale.Probabilities.Count > 0) Flag("Mesh birth size sampled at the median per axis");
         }
         else if (exportTextures && e.Mesh != null)
         {
@@ -107,8 +119,9 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
         }
         else if (e.Primitive == ParticlePrimitive.CameraQuad && type != "CameraQuad")
             Flag($"{type} falls back to a camera sprite", PortStatus.Missing);
-        if (e.Primitive is ParticlePrimitive.Beam or ParticlePrimitive.Trail)
-            Flag($"{e.Primitive} geometry replaced by sprites", PortStatus.Missing);
+        if (e.Primitive == ParticlePrimitive.Beam) Flag("Straight beam requires a CP1 target");
+        if (e.Primitive == ParticlePrimitive.Trail && timing != null)
+            Flag(ParticleExport.Ribbon(e, timing) ? "Ribbon through live particles in spawn order" : "Single trail anchored at CP0");
         if (e.GroundPlane) Flag("Projection flattened to ground plane");
         var follow = ParticleExport.FollowsOrigin(e);
         if (ParticleExport.ReleaseWindow(e) != null) Flag("Attachment release mapped to position-lock fade");
@@ -131,12 +144,8 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
         var hemisphere = !angleCurves && ParticleExport.HemisphereRay(e, spawn) != 0;
         var sampledAxis = angleCurves || hemisphere;
         var aspect = exportTextures && ParticleExport.HasAspectSheet(e);
-        var animatedTint = native || sampledAxis || streak || follow || (aspect && e.DirectionOriented) ||
-            (exportTextures && e.Mesh != null && (e.IsGroundLayer || e.Mesh.CameraFacing));
-        if (!animatedTint && e.Color.Keys.Any(k => new Vector3(k.Value.X, k.Value.Y, k.Value.Z) !=
-            new Vector3(e.Color.Keys[0].Value.X, e.Color.Keys[0].Value.Y, e.Color.Keys[0].Value.Z)) ||
-            Varies(e.BirthColor) || Randomized(e.BirthColor) || Randomized(e.Color))
-            Flag("Color variation sampled");
+        if (Varies(e.BirthColor)) Flag("Birth tint sampled at emitter start");
+        if (Randomized(e.BirthColor) && Randomized(e.Color)) Flag("Birth and life tint probabilities paired by channel");
         if (hemisphere) Flag("Hemisphere sampled using normalized random directions");
         if (angleCurves) Flag("Birth pitch and yaw probability curves with interpolated direction components");
         var radial = sampledAxis;
@@ -150,33 +159,39 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
                 if (birth.Drift > 0) Flag("Sub-percent acceleration drift omitted");
             }
         }
-        var billboard = ParticleExport.HasBillboardRoll(e);
+        var billboard = ParticleExport.HasBillboardRoll(e) || ParticleExport.HasPlanarRoll(e);
         if (e.DragField != null && (timing == null || ParticleExport.ContainedDrag(e, spawn, timing, 1) == null))
             Flag("Spatial drag outside supported launch bounds omitted", PortStatus.Missing);
         if (spawn.Geometry == SpawnGeometry.Sphere && e.Primitive == ParticlePrimitive.Ray && e.EmitRotations.Length == 2) Flag("Two-axis spawn offset sampled on a sphere");
         if (spawn.Geometry == SpawnGeometry.Cone) Flag("Tilt distribution approximated by cone sampling");
-        if (Varies(e.Rotation) || Varies(e.BirthRotation) || (!billboard && !streak && e.Mesh == null && e.BirthRotationVelocity.Constant != Vector3.Zero) ||
-            Varies(e.BirthRotationVelocity))
+        if (aspect && ParticleExport.GroundQuad(e) && ParticleExport.ProjectGroundPitch(e))
+            Flag("Small pitch change projected into ground texture frames");
+        else if (!native && !ParticleExport.HasGroundSpin(e) && ((!billboard && Varies(e.Rotation)) || Varies(e.BirthRotation) || (!billboard && !streak && e.Mesh == null && e.BirthRotationVelocity.Constant != Vector3.Zero) ||
+            Varies(e.BirthRotationVelocity)))
             Flag("Spin or rotation sampled at midlife");
         if (streak && e.BirthRotationVelocity.Constant.X != 0) Flag("Local pitch spin approximated by trail roll");
         if (streak && (e.BirthRotationVelocity.Constant.Y != 0 || e.BirthRotationVelocity.Constant.Z != 0))
             Flag("Trail yaw or Z spin omitted");
         if (ParticleExport.UprightFan(e)) Flag("Vertical sprite faces the camera around world Z");
-        else if (e.Mesh != null && (e.BirthRotationVelocity.Constant.X != 0 || e.BirthRotationVelocity.Constant.Z != 0))
+        else if (!native && e.Mesh != null && (e.BirthRotationVelocity.Constant.X != 0 || e.BirthRotationVelocity.Constant.Z != 0))
             Flag("Out-of-plane mesh spin omitted");
         else if (!native && e.Mesh == null && !radial && !billboard && Randomized(e.BirthRotation)) Flag("Birth rotation distribution simplified");
         if (e.Primitive == ParticlePrimitive.Ray && e.BirthScale.Probabilities.FirstOrDefault()?.Keys.Any(k => k.Value < 0) == true)
             Flag("Signed width exported as magnitude without UV mirroring");
-        if (Varies(e.BirthScale) || e.BirthScale.Probabilities.Skip(sampledAxis ? 2 : e.Primitive == ParticlePrimitive.Ray ? 1 : 0).Any(p => p.Keys.Count > 2))
+        if (!native && Varies(e.BirthScale) || e.BirthScale.Probabilities.Skip(sampledAxis ? 2 : e.Primitive == ParticlePrimitive.Ray ? 1 : 0).Any(p => p.Keys.Count > 2))
             Flag("Birth size sampled or made uniform");
-        if (Varies(e.Position) || Varies(e.EmitOffset) || Varies(e.BirthVelocity) || Varies(e.Velocity) ||
+        if (Varies(e.Position) || Varies(e.EmitOffset) && !(native && ParticleExport.HasBirthHeight(e)) || Varies(e.BirthVelocity) || Varies(e.Velocity) ||
             Varies(e.Acceleration) || Varies(e.BirthAcceleration) || Varies(e.WorldAcceleration) ||
             Varies(e.BirthDrag) || Varies(e.Drag) || e.EmitRotations.Any(pair => Varies(pair.Angle)))
             Flag("Changing motion sampled at emitter start");
-        if (Randomized(e.BirthAcceleration) || Randomized(e.Acceleration) || Randomized(e.BirthDrag) ||
-            Randomized(e.Drag) || Randomized(e.WorldAcceleration)) Flag("Random force or drag omitted");
+        var reserved = e.Primitive is ParticlePrimitive.Ray or ParticlePrimitive.Beam ||
+            spawn.Geometry == SpawnGeometry.Ring || ParticleExport.AnchoredDebris(e, timing) ||
+            e.Primitive == ParticlePrimitive.Trail && timing != null && !ParticleExport.Ribbon(e, timing);
+        if (Randomized(e.BirthAcceleration) || Randomized(e.BirthDrag) || Randomized(e.Acceleration) ||
+            Randomized(e.Drag) || Randomized(e.WorldAcceleration))
+            Flag(reserved ? "Random force or drag omitted" : "Force and drag probability curves sampled per axis at birth");
         var drag = e.BirthDrag.Evaluate(0, Vector3.Lerp);
-        if (!streak && (drag.X != drag.Y || drag.Y != drag.Z)) Flag("Axis drag reduced to one value");
+        if (reserved && (drag.X != drag.Y || drag.Y != drag.Z)) Flag("Axis drag reduced to one value");
         if (e.EmitRotations.Length > 0 && spawn.Geometry == SpawnGeometry.Box &&
             (spawn.PositionMin != spawn.PositionMax || spawn.VelocityMin != spawn.VelocityMax))
             Flag("Rotated launch bounded by a box");
@@ -190,8 +205,9 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
             e.Primitive is ParticlePrimitive.CameraQuad or ParticlePrimitive.CameraUnitQuad)
             Flag(streak && ParticleExport.SpeedStreak(e) ? "Trail stretch uses world speed and projected direction" :
                 "Speed-dependent billboard stretch is preview only");
-        if (e.DirectionOriented && e.Primitive == ParticlePrimitive.ArbitraryQuad && !streak)
-            Flag(ParticleExport.RotatedDebrisBurst(e, timing) && ParticleExport.OutwardDebris(e) ?
+        if (e.DirectionOriented && e.Primitive == ParticlePrimitive.ArbitraryQuad && !streak && !ParticleExport.GroundQuad(e))
+            Flag(SpawnConversion.RadialGroundCard(e) ? "Radial ground heading with sampled spark lengths" :
+                ParticleExport.RotatedDebrisBurst(e, timing) && ParticleExport.OutwardDebris(e) ?
                 "Full turns distributed around the ring with bounded tilt and yaw to separate streaks" :
                 ParticleExport.RotatedDebrisBurst(e, timing) ? "Emit rotation ranges mapped to RingWave roll, pitch and yaw with approximate rotation order" :
                 ParticleExport.DirectedShell(e) ? "Spherical launch with screen velocity alignment" : "Velocity frame replaced by fixed plane");
@@ -202,7 +218,9 @@ public sealed record ParticleAudit(PortStatus Status, string Renderer, string[] 
         if (exportTextures && ParticleExport.OutwardDebris(e))
             Flag("Outward velocity-aligned streak with projected width approximated at 40 percent");
         var renderer = status == PortStatus.Skipped ? "None" : 
-            e.Primitive == ParticlePrimitive.Ray || streak || ParticleExport.AnchoredDebris(e, timing) ? "C_OP_RenderTrails" : "C_OP_RenderSprites";
+            native ? "C_OP_RenderModels" : timing != null && ParticleExport.Ribbon(e, timing) ? "C_OP_RenderRopes" :
+            e.Primitive is ParticlePrimitive.Ray or ParticlePrimitive.Beam or ParticlePrimitive.Trail ||
+            streak || ParticleExport.AnchoredDebris(e, timing) ? "C_OP_RenderTrails" : "C_OP_RenderSprites";
         return new(status, renderer, reasons.ToArray());
     }
 }

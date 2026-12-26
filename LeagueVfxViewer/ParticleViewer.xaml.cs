@@ -32,6 +32,9 @@ public partial class ParticleViewer : UserControl
         prefs.PlayChildren = IncludeChildren.IsChecked == true;
         prefs.Repeat = Loop.IsChecked == true;
         prefs.ParticleSpeed = Speed.SelectedIndex;
+        prefs.PlayParticleSound = PlaySound.IsChecked == true;
+        prefs.ParticleVolume = (int)SoundVolume.Value;
+        prefs.ParticleSounds = _soundChoices;
         prefs.ExportOpen = ExportToggle.IsChecked == true;
         _export.CapturePreferences(prefs);
         if (_restore != null && (Systems.SelectedItem is not ParticleEntry current || current.Id == _restore.SystemId)) return;
@@ -47,6 +50,9 @@ public partial class ParticleViewer : UserControl
     {
         _resolver = resolver;
         InitializeComponent();
+        Controls.ParticleNameMenu.Attach(Systems);
+        Controls.ParticleNameMenu.Attach(RecentSystems);
+        InitializeSound(preferences);
         var saved = archives.FirstOrDefault(a => a.RelativePath == preferences?.Archive);
         if (saved != null)
         {
@@ -167,6 +173,7 @@ public partial class ParticleViewer : UserControl
 
     private async void LoadArchive()
     {
+        ClearSound(archiveChanged: true);
         _scan?.Cancel();
         _load?.Cancel();
         _catalog = null;
@@ -261,6 +268,7 @@ public partial class ParticleViewer : UserControl
 
     private void ClearPreview()
     {
+        ClearSound();
         Hierarchy.Items.Clear();
         _playing = null;
         _export.SelectSystem(null);
@@ -322,14 +330,15 @@ public partial class ParticleViewer : UserControl
 
     private static TreeViewItem SystemNode(ParticleSystemDefinition system, HashSet<uint> visited)
     {
-        var node = new TreeViewItem { Header = system.DisplayName, Tag = system };
+        var node = new TreeViewItem { Header = system.DisplayName, Tag = system,
+            ContextMenu = Controls.ParticleNameMenu.Create(system.Name) };
         if (!visited.Add(system.PathHash)) return node;
         foreach (var emitter in system.Emitters.OrderByDescending(e => e.Children.Length))
         {
             var branch = new TreeViewItem
             {
                 Header = emitter.DisplayName, ToolTip = emitter.Details, IsExpanded = emitter.Children.Length > 0,
-                Tag = new ParticleSystemDefinition(emitter.Name, system.PathHash, [emitter])
+                Tag = new ParticleSystemDefinition(emitter.Name, system.PathHash, [emitter]) { SoundEvents = system.SoundEvents }
             };
             foreach (var child in emitter.Children)
             {
@@ -346,6 +355,7 @@ public partial class ParticleViewer : UserControl
     private void NodeChanged(object sender, RoutedPropertyChangedEventArgs<object> args)
     {
         if (args.NewValue is not TreeViewItem { Tag: ParticleSystemDefinition system }) return;
+        if (_playing?.PathHash != system.PathHash) ClearSound();
         _playing = system;
         Source2Button.IsEnabled = !IsExporting;
         TitleText.Text = system.DisplayName;
@@ -377,7 +387,7 @@ public partial class ParticleViewer : UserControl
         IncludeChildren.IsEnabled = !approximate;
         Viewport.SetParticleChildren(approximate ? _export!.WithChildren : IncludeChildren.IsChecked == true);
         Viewport.SetParticleSystem(approximate ? _export!.Simulation : _playing, resetView: false);
-        Viewport.SetParticlesPaused(_paused);
+        Viewport.SetParticlesPaused(_paused || _soundLoad != null);
         ApplySpeed();
     }
 
@@ -407,13 +417,16 @@ public partial class ParticleViewer : UserControl
         PauseButton.Content = "Pause";
         Viewport.SetParticlesPaused(false);
         Viewport.RestartParticles();
+        PlayLinkedSound();
     }
 
     private void Pause(object sender, RoutedEventArgs args)
     {
         _paused = !_paused;
         PauseButton.Content = _paused ? "Resume" : "Pause";
-        Viewport.SetParticlesPaused(_paused);
+        Viewport.SetParticlesPaused(_paused || _soundLoad != null);
+        try { _soundPlayer.SetPaused(_paused); }
+        catch (System.Runtime.InteropServices.COMException ex) { SoundStatus.Text = ex.Message; }
     }
 
     private void ChildrenChanged(object sender, RoutedEventArgs args)
@@ -437,6 +450,8 @@ public partial class ParticleViewer : UserControl
 
     internal void Shutdown()
     {
+        ClearSound(archiveChanged: true);
+        _soundPlayer.Dispose();
         _scan?.Cancel();
         _load?.Cancel();
         Viewport.Dispose();

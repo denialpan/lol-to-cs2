@@ -6,19 +6,52 @@ namespace LeagueVfxViewer.Services;
 
 internal static class ScbModel
 {
+    internal static bool NeedsAtlas(ParticleEmitterDefinition e) =>
+        e.AtlasColumns != 1 || e.AtlasRows != 1 || NeedsAtlas(e.Material);
+
     internal static bool NeedsAtlas(ParticleMaterial m) =>
         m.BaseUv.Complex || m.Mult != null || m.Lookup != null || m.AlphaRef > 0 ||
         (m.Drive != null && !(m.Drive.Keys.Count > 0 && m.Drive.Keys.All(k => k.Value == 0) &&
             m.Mixer.Constant == Vector4.UnitW && m.Mixer.Keys.Count == 0 && m.Width >= 1 + m.FeatherOut));
 
+    internal static bool AnimatedRotation(ParticleEmitterDefinition e) =>
+        e.Rotation.Keys.Count != 0 || e.Rotation.Constant != Vector3.Zero || e.BirthRotationVelocity.Constant != Vector3.Zero;
+
+    private static bool RandomYawSpeed(ParticleEmitterDefinition e) =>
+        e.BirthRotationVelocity.Probabilities.Count == 3 &&
+        e.BirthRotationVelocity.Probabilities[1].Keys.Count == 2 &&
+        e.BirthRotationVelocity.Constant is { X: 0, Y: not 0, Z: 0 };
+
     internal static bool Supports(ParticleEmitterDefinition e)
     {
         return e.Scb is { Length: > 0 } && e.Texture != null && !e.DirectionOriented && !e.IsDistortion &&
-            e.BlendMode is ParticleBlendMode.Alpha or ParticleBlendMode.AlphaAdd &&
+            e.BlendMode is ParticleBlendMode.Alpha or ParticleBlendMode.AlphaAdd or ParticleBlendMode.Add or ParticleBlendMode.PremultipliedAlpha &&
             e.BirthRotation.Keys.Count == 0 && e.BirthRotation.Probabilities.All(p => p.Keys.Count <= 2) &&
-            e.BirthScale.Keys.Count == 0 && e.Rotation.Keys.Count == 0 && e.Rotation.Constant == Vector3.Zero &&
-            e.BirthRotationVelocity.Constant == Vector3.Zero && e.BirthRotationVelocity.Keys.Count == 0 &&
+            (e.BirthScale.Keys.Count == 0 || e.UniformScale && e.BirthScale.Keys.All(k => k.Value.X >= 0) &&
+                e.BirthScale.Probabilities.FirstOrDefault() is not { Keys.Count: > 2 }) &&
+            e.BirthRotationVelocity.Keys.Count == 0 &&
+            (!AnimatedRotation(e) || e.BirthRotation.Probabilities.Count == 0 &&
+                (e.BirthRotationVelocity.Probabilities.Count == 0 || RandomYawSpeed(e)) && e.Rotation.Probabilities.Count == 0) &&
             e.Material.Maps().All(map => map.Image != null);
+    }
+
+    // The translucent model shader multiplies color by opacity. Undo the
+    // source premultiplication in linear light. For emissive pixels use the
+    // smallest representable coverage that keeps the RGB contribution intact.
+    internal static ParticleTextureData ModelColor(ParticleEmitterDefinition e, ParticleTextureData image)
+    {
+        if (e.BlendMode != ParticleBlendMode.PremultipliedAlpha) return image;
+        var pixels = (byte[])image.RgbaPixels.Clone();
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            var peak = Math.Max(pixels[i], Math.Max(pixels[i+1], pixels[i+2]));
+            var alpha = Math.Max(pixels[i+3], (byte)MathF.Ceiling(255 * ExportTexture.Decode(peak)));
+            if (alpha == 0) continue;
+            for (int c = i; c < i+3; c++)
+                pixels[c] = ExportTexture.Encode(ExportTexture.Decode(pixels[c]) * 255 / alpha);
+            pixels[i+3] = alpha;
+        }
+        return new(image.Width, image.Height, pixels);
     }
 
     internal static ParticleTextureData Opacity(ParticleTextureData image)
@@ -34,15 +67,16 @@ internal static class ScbModel
 
     internal static ModelRenderer Write(ParticleEmitterDefinition e, Vector3 size, bool forward,
         string id, string folder, Dictionary<string,string> files, Dictionary<string,ParticleTextureData> images,
-        bool translucent, ModelUvLayout? layout)
+        bool translucent, ModelUvLayout? layout, float lifetime)
     {
         var model = $"models/league/{folder}/{id}";
         var surface = $"materials/particle/league/{folder}/{id}";
         var animated = layout.HasValue;
         if (!animated)
         {
-            images.Add(id + ".png", e.Texture!);
-            images.Add(id + "_alpha.png", Opacity(e.Texture!));
+            var color = ModelColor(e, e.Texture!);
+            images.Add(id + ".png", color);
+            images.Add(id + "_alpha.png", Opacity(color));
         }
         // RenderModels publishes a render attribute. The VMAT must explicitly
         // consume it, otherwise the frame stays at the material's default.
@@ -59,7 +93,7 @@ internal static class ScbModel
                 g_flAnimationFrame "return floor({{ModelRenderer.FrameAttribute}} + 0.5);"
             }
             """ : "";
-        var additive = e.BlendMode == ParticleBlendMode.AlphaAdd;
+        var additive = e.BlendMode is ParticleBlendMode.AlphaAdd or ParticleBlendMode.Add;
         // generic.vfx has no scripted atlas feature. CS2 unlit mode 1 is
         // translucent, 2 is alpha test, and 4 is additive.
         var generic = translucent && !animated;
@@ -99,12 +133,22 @@ internal static class ScbModel
         // Keep the mesh in local axes for nonuniform scale, then rotate the
         // model in Source's pitch/yaw/roll convention. Fold deterministic yaw
         // into geometry only when horizontal scale is symmetric.
-        var baked = e.BirthRotation.Probabilities.Count == 0 && e.BirthRotation.Constant is { X: 0, Z: 0 } &&
+        var baked = !AnimatedRotation(e) && e.BirthRotation.Probabilities.Count == 0 && e.BirthRotation.Constant is { X: 0, Z: 0 } &&
             (e.UniformScale || e.Scale.Constant.X == e.Scale.Constant.Z && e.Scale.Keys.All(k => k.Value.X == k.Value.Z));
         var yaw = Matrix4x4.CreateRotationY((baked ? e.BirthRotation.Constant.Y : 0) * MathF.PI / 180);
         float Median(int axis) => e.BirthScale.Probabilities.ElementAtOrDefault(axis)?.Evaluate(.5f, float.Lerp) ?? 1;
         size *= new Vector3(Median(0), Median(1), Median(2));
-        if (e.UniformScale) size = new(size.X);
+        // Animated uniform birth size lives on the particle, so the shared
+        // model must stay in source units, without a baked median or first key.
+        if (e.UniformScale) size = e.BirthScale.Keys.Count > 0 ? Vector3.One : new(size.X);
+        // Keep constant reflections in the mesh winding. The renderer then
+        // receives positive size curves, including growth from zero.
+        var reflection = Vector3.One;
+        if (!e.UniformScale)
+            for (var axis = 0; axis < 3; axis++)
+                if (e.Scale.Keys.Count > 0 && e.Scale.Keys.All(k => k.Value[axis] <= 0) &&
+                    e.Scale.Keys.Any(k => k.Value[axis] < 0)) reflection[axis] = -1;
+        size *= reflection;
         Vector3 Position(MeshCorner corner)
         {
             var p = Vector3.Transform(corner.Position * size, yaw);
@@ -113,7 +157,7 @@ internal static class ScbModel
         files.Add(id + ".dmx", Geometry(e.Scb!, Position, surface + ".vmat", size.X * size.Y * size.Z < 0, layout));
         var keys = e.Scale.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1).Append(0f).Append(1f).Distinct().Order()
             .Select(t => {
-                var s = e.Scale.Evaluate(t, Vector3.Lerp);
+                var s = e.Scale.Evaluate(t, Vector3.Lerp) * reflection;
                 return (t, e.UniformScale ? new Vector3(s.X) : new Vector3(s.X, s.Z, s.Y));
             }).ToArray();
         (float, float) Angle(int axis, float sign, float offset = 0)
@@ -121,8 +165,19 @@ internal static class ScbModel
             var (lo, hi) = ParticleExport.SpinRange(e.BirthRotation, axis);
             return sign < 0 ? (offset - hi, offset - lo) : (offset + lo, offset + hi);
         }
+        var randomSpin = RandomYawSpeed(e);
         return new(model + ".vmdl", keys, translucent, animated ? ParticleSheet.AnimationFrames : 0,
-            baked ? [] : [Angle(2, -1), Angle(1, 1, forward ? 90 : 0), Angle(0, 1)]);
+            baked ? [] : [Angle(2, -1), Angle(1, 1, forward ? 90 : 0), Angle(0, 1)])
+        {
+            YawSpeed = randomSpin ? ParticleExport.SpinRange(e.BirthRotationVelocity, 1) : null,
+            RotationKeys = !AnimatedRotation(e) ? [] : e.Rotation.Keys.Select(k => k.Time)
+                .Where(t => t > 0 && t < 1).Append(0f).Append(1f).Distinct().Order().Select(t =>
+                {
+                    var a = e.BirthRotation.Constant + e.Rotation.Evaluate(t, Vector3.Lerp) +
+                        (randomSpin ? Vector3.Zero : e.BirthRotationVelocity.Constant * (t * lifetime));
+                    return (t, new Vector3(-a.Z, a.Y + (forward ? 90 : 0), a.X));
+                }).ToArray()
+        };
     }
 
     private static string Geometry(MeshCorner[] corners, Func<MeshCorner,Vector3> transform, string material,

@@ -8,7 +8,7 @@ using LeagueVfxViewer.Source2;
 
 namespace LeagueVfxViewer.Services;
 
-public sealed class ParticleExport
+public sealed partial class ParticleExport
 {
     public string ParticleFolder { get; }
     public string TextureFolder { get; }
@@ -41,7 +41,7 @@ public sealed class ParticleExport
             return null;
         return sheet.Render(index);
     }
-    public int Layers => Preview.Emitters.Count;
+    public int Layers => Preview.AllEmitters().Count();
     private readonly string _destination;
 
     private ParticleExport(string destination, string particleFolder, string textureFolder, Dictionary<string,string> files,
@@ -101,8 +101,9 @@ public sealed class ParticleExport
         var modelAtlases = new Dictionary<string, ParticleSheet>();
         var textures = new Dictionary<(ParticleTextureData, int, int, int, int, bool), string>();
         var preview = new List<ParticleEmitterDefinition>();
+        var liveChildren = new Dictionary<string, Dictionary<ParticleSystemDefinition, List<ParticleEmitterDefinition>>>();
         var layers = new List<(string File, int Pass, Emission Timing, Sprite Sprite,
-            ParticleSystemDefinition? LocalSystem, Func<float, ParticleEmitterDefinition> Preview)>();
+            ParticleSystemDefinition Owner, ParticleEmitterDefinition Emitter, bool Local, Func<float, int, ParticleEmitterDefinition> Preview)>();
         var origins = new Dictionary<ParticleSystemDefinition, float>();
         var notes = new StringBuilder();
         Vector3 Convert(Vector3 v) => new Vector3(v.X, -v.Z, v.Y) * scale;
@@ -121,13 +122,30 @@ public sealed class ParticleExport
         // League forward (+Z) becomes -Y after converting to Z-up. Source
         // control points face +X. Use one heading for the entire local effect,
         // including centered layers, but leave centered bursts and world FX alone.
+        // Some strips have their pivot at the near edge in the SCB itself.
+        // Their emitter can be centered even though the geometry extends forward.
+        static bool ForwardStrip(ParticleEmitterDefinition layer)
+        {
+            if (layer.Scb is not { Length: > 0 } corners) return false;
+            var min = corners[0].Position;
+            var max = min;
+            foreach (var corner in corners)
+            {
+                min = Vector3.Min(min, corner.Position);
+                max = Vector3.Max(max, corner.Position);
+            }
+            var span = max - min;
+            return span.Z > Math.Max(span.X, span.Y) && (min.Z >= -1e-4f || max.Z <= 1e-4f);
+        }
         var localHeadings = new Dictionary<ParticleSystemDefinition, bool>();
         bool HasLocalOffset(ParticleSystemDefinition system)
         {
             if (localHeadings.TryGetValue(system, out var found)) return found;
             return localHeadings[system] = system.Emitters.Any(layer =>
             {
-                if (layer.Disabled || !layer.LocalOrientation || layer.Primitive == ParticlePrimitive.NonRenderable) return false;
+                if (layer.Disabled || layer.Primitive == ParticlePrimitive.NonRenderable) return false;
+                if ((layer.LocalOrientation || layer.FollowOrientation) && ForwardStrip(layer)) return true;
+                if (!layer.LocalOrientation) return false;
                 var bounds = SpawnConversion.Convert(layer, 1);
                 var sum = bounds.PositionMin + bounds.PositionMax;
                 return sum.X * sum.X + sum.Y * sum.Y > 1e-6f;
@@ -136,7 +154,21 @@ public sealed class ParticleExport
         var analysis = Source2Analysis.Analyze(root, children, (system, e, timing) =>
         {
             var label = system.Name + " / " + e.Name;
-            if ((e.IsDistortion && (!exportTextures || !e.CanDistort)) || e.Primitive == ParticlePrimitive.NonRenderable)
+            // The warning's swipe should fire with the rest of Dust. Keep the
+            // authored 30 ms lead-in when Dust is exported on its own.
+            if (!ReferenceEquals(system, root) &&
+                system.Name.EndsWith("_R_Cas_Dust", StringComparison.OrdinalIgnoreCase) &&
+                e.Name.StartsWith("slice", StringComparison.OrdinalIgnoreCase) &&
+                Math.Abs(timing.Delay - .03f) < .0001f && timing.LifetimeSeconds.Count == 0 &&
+                root.Emitters.Any(parent => !parent.Disabled && !parent.EmitOnDeath && CertainTrigger(parent) &&
+                    parent.Children.Any(link => ReferenceEquals(link.System, system))) &&
+                CanReceiveEvent(e, timing with { Delay = 0 }))
+            {
+                timing = timing with { Delay = 0 };
+                notes.AppendLine($"{label} - synchronized swipe with Dust birth (30 ms lead-in removed).");
+            }
+            if ((e.IsDistortion && (!exportTextures || !e.CanDistort)) ||
+                e.Primitive == ParticlePrimitive.NonRenderable && (!children || !e.Children.Any(c => c.System != null)))
             {
                 notes.AppendLine($"Skipped {label} (distortion or non-rendering layer)");
                 return;
@@ -147,17 +179,28 @@ public sealed class ParticleExport
             var native = exportModels && exportTextures && ScbModel.Supports(e);
             if (exportModels && e.Scb != null && !native)
                 notes.AppendLine($"{label} - sprite fallback (unsupported mesh transform, material or textures disabled).");
-            var aspect = !native && exportTextures && HasAspectSheet(e);
+            var groundSpin = HasGroundSpin(e);
+            var yawRange = groundSpin ? SpinRange(e.BirthRotation, 1) : default;
+            // World-Z cards can show identical initial headings despite a random
+            // roll initializer. Store full-turn yaw in the selected sequence.
+            var bakeYaw = exportTextures && e.Texture != null && groundSpin &&
+                Math.Abs(yawRange.Max - yawRange.Min - 360) < .001f;
+            var aspect = bakeYaw || !native && exportTextures && HasAspectSheet(e);
             var planar = aspect && GroundQuad(e);
-            var alignForward = e.LocalOrientation && HasLocalOffset(system);
-            var envelope = aspect ? ParticleSheet.Envelope(e) : Vector3.One;
+            var growth = planar ? ParticleSheet.BirthGrowth(e, timing) : null;
+            var alignForward = (e.LocalOrientation || e.FollowOrientation && e.Scb != null) && HasLocalOffset(system);
+            var envelope = growth?.Envelope ?? (aspect ? ParticleSheet.Envelope(e) : Vector3.One);
             var billboard = HasBillboardRoll(e);
+            var planarRoll = HasPlanarRoll(e);
+            var rollAxis = planarRoll ? 2 : 0;
             var mesh = !native && exportTextures && e.Texture != null ? e.Mesh : null;
             var fan = UprightFan(e);
             var meshAxis = mesh is { CameraFacing: true } ? 2 : 1;
-            var roll = mesh != null ? SpinRange(e.BirthRotation, meshAxis) : billboard ? SpinRange(e.BirthRotation) : default;
-            var bakeRoll = aspect && roll.Max - roll.Min >= 359.99f && e.BirthRotationVelocity.Constant.X == 0;
-            var subtract = exportTextures && e.BlendMode == ParticleBlendMode.Subtract && e.Texture != null;
+            var roll = mesh != null ? SpinRange(e.BirthRotation, meshAxis) : billboard || planarRoll ? SpinRange(e.BirthRotation, rollAxis) : default;
+            var bakeRoll = bakeYaw || aspect && !planarRoll && roll.Max - roll.Min >= 359.99f &&
+                e.BirthRotationVelocity.Constant.X == 0 && e.Rotation.Keys.Count == 0 &&
+                e.BirthRotation.Probabilities.FirstOrDefault() is { Keys.Count: <= 2 };
+            var subtract = !e.IsDistortion && exportTextures && e.BlendMode == ParticleBlendMode.Subtract && e.Texture != null;
             var radius = aspect ? Math.Max(.1f, ParticleSheet.Extent(birthSize)) : Math.Abs(birthSize.X) * (isRay ? 0.5f : 1f);
             if (mesh is { Oriented: true }) radius = mesh.Extent * scale;
             else if (mesh != null) radius *= mesh.Extent;
@@ -165,21 +208,25 @@ public sealed class ParticleExport
             var keys = e.Scale.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1)
                 .Append(0f).Append(1f).Distinct().Order()
                 .Select(t => (Time: t, Scale: mesh is { Oriented: true } ? 1f : aspect
-                    ? ParticleSheet.FrameExtent(e, birthSize * envelope * e.Scale.Evaluate(t, Vector3.Lerp), bakeRoll) / radius
+                    ? ParticleSheet.FrameExtent(e, (growth == null ? birthSize : new Vector3(radius)) * envelope * e.Scale.Evaluate(t, Vector3.Lerp), bakeRoll) / radius
                     : Math.Abs(e.Scale.Evaluate(t, Vector3.Lerp).X))).ToArray();
             var animated = keys.Any(k => k.Scale != keys[0].Scale);
             if (!animated) radius *= keys[0].Scale;
             // Apply visual sizing after deriving normalized curves so their
             // keys and tangents remain identical to the unadjusted export.
-            if (e.SizeMultiplier != 1)
+            var sizeMultiplier = e.SizeMultiplier * e.ExportSizeMultiplier;
+            if (sizeMultiplier != 1)
             {
-                radius *= e.SizeMultiplier;
-                birthSize *= e.SizeMultiplier;
-                notes.AppendLine($"{label} - preview and export size multiplier {e.SizeMultiplier:R}.");
+                radius *= sizeMultiplier;
+                birthSize *= sizeMultiplier;
+                notes.AppendLine($"{label} - Source 2 preview and export size multiplier {sizeMultiplier:R}.");
             }
             var multipliers = aspect || mesh is { Oriented: true } ? [] : WidthMultipliers(e.BirthScale.Probabilities.FirstOrDefault(), isRay);
             var birthColor = e.BirthColor.Evaluate(0, Vector4.Lerp);
             var spawn = SpawnConversion.Convert(e, scale);
+            var radialCard = SpawnConversion.RadialGroundCard(e);
+            if (radialCard)
+                notes.AppendLine($"{label} - ground card facing radial motion, ring radius {spawn.RadiusMin:R}, texture side offset {SpawnConversion.CardSideOffset(e) * scale:R}.");
             var anchored = AnchoredDebris(e, timing);
             if (RotatedDebrisBurst(e, timing))
             {
@@ -209,19 +256,21 @@ public sealed class ParticleExport
             var follow = FollowsOrigin(e);
             var angleCurves = RayProbabilities(e, spawn);
             var hemisphere = angleCurves == null ? HemisphereRay(e, spawn) : 0;
-            var animateTint = native || mesh is { CameraFacing: true } || angleCurves != null || hemisphere != 0 ||
-                streak || follow || subtract || (aspect && e.DirectionOriented) || (mesh != null && e.IsGroundLayer);
-            var color = birthColor * e.Color.Evaluate(animateTint ? 0 : 0.5f, Vector4.Lerp);
+            var randomColor = !subtract && (e.BirthColor.Probabilities.Count > 0 || e.Color.Probabilities.Count > 0);
+            var randomTint = randomColor && e.BirthColor.Probabilities.Take(3).Concat(e.Color.Probabilities.Take(3))
+                .Any(p => p.Keys.Count == 0 ? p.Constant != 1 : p.Keys.Any(k => k.Value != 1));
+            var color = birthColor * e.Color.Evaluate(0, Vector4.Lerp);
+            if (randomTint) color = new Vector4(Vector3.One, color.W);
             var alphaKeys = e.Color.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1)
                 .Append(0f).Append(1f).Distinct().Order()
                 .Select(t => (Time: t, Scale: Math.Clamp(birthColor.W * e.Color.Evaluate(t, Vector4.Lerp).W, 0, 1)))
                 .ToArray();
-            var tints = animateTint ? alphaKeys.Select(k =>
+            var tints = alphaKeys.Select(k =>
             {
                 var c = birthColor * e.Color.Evaluate(k.Time, Vector4.Lerp);
                 return (k.Time, Tint: new Vector3(c.X, c.Y, c.Z));
-            }).ToArray() : [];
-            if (tints.All(k => k.Tint == tints[0].Tint)) tints = [];
+            }).ToArray();
+            if (!randomTint && tints.All(k => k.Tint == tints[0].Tint)) tints = [];
             color.W = alphaKeys.Max(k => k.Scale);
             if (alphaKeys.All(k => k.Scale == color.W)) alphaKeys = [];
             else if (color.W > 0) alphaKeys = alphaKeys.Select(k => (k.Time, k.Scale / color.W)).ToArray();
@@ -232,18 +281,19 @@ public sealed class ParticleExport
                 color.W = 1;
                 alphaKeys = [];
             }
-            var birthAngles = e.BirthRotation.Evaluate(0, Vector3.Lerp);
+            var birthAngles = FixedBirthAngles(e);
             var allDirections = false;
             var pitchSpread = 0f;
             if (isRay) birthAngles = RayBirthAngles(e.BirthRotation, out allDirections, out pitchSpread);
-            var angles = streak || billboard ? birthAngles + e.Rotation.Evaluate(0, Vector3.Lerp) : ExportAngles(e, timing, birthAngles);
+            var angles = streak || billboard || planarRoll || groundSpin || planar ? birthAngles + e.Rotation.Evaluate(0, Vector3.Lerp) : ExportAngles(e, timing, birthAngles);
             var (normal, rotation, upright) = SpritePlane(e, angles);
             if (mesh is { Oriented: true }) (normal, rotation, upright) = (mesh.Normal, 0, false);
             else if (mesh is { CameraFacing: true }) (normal, rotation, upright) = (null, 0, false);
             else if (mesh != null) (normal, rotation, upright) = (Vector3.UnitZ, roll.Min == roll.Max ? roll.Min : 0, false);
             if (planar) (normal, rotation, upright) = (Vector3.UnitZ, 0, false);
             if (fan) (normal, rotation, upright) = (Vector3.UnitY, 0, true);
-            if (billboard) rotation = roll.Min == roll.Max ? roll.Min + e.Rotation.Evaluate(0, Vector3.Lerp).X : 0;
+            if (billboard || planarRoll)
+                rotation = roll.Min == roll.Max ? roll.Min + e.Rotation.Evaluate(0, Vector3.Lerp)[rollAxis] : 0;
             RayGeometry? ray = null;
             if (isRay)
             {
@@ -276,29 +326,58 @@ public sealed class ParticleExport
                 (e.Primitive is ParticlePrimitive.CameraQuad or ParticlePrimitive.CameraUnitQuad || DirectedShell(e));
             if (screenVelocity) (normal, upright) = (null, false);
             if (e.IsDistortion)
-                notes.AppendLine($"{label} - distortion mode {e.DistortionMode}, screen refraction {e.DistortionStrength:R}, opacity mask and normal map.");
+            {
+                // Match the scene-sampling preview. Source color controls
+                // opacity only and must never tint the displacement vectors.
+                color = new(Vector3.One, color.W);
+                randomTint = false;
+                tints = [];
+                notes.AppendLine($"{label} - distortion mode {e.DistortionMode}, refraction only {e.DistortionStrength:R}, no color pass.");
+            }
             var sprite = new Sprite(spawn,
-                Convert(e.BirthAcceleration.Constant + e.Acceleration.Constant),
+                Convert(e.BirthAcceleration.Evaluate(0, Vector3.Lerp) + e.Acceleration.Evaluate(0, Vector3.Lerp)),
                 color, Math.Max(0.1f, radius),
-                !e.BlackMeshMask && e.BlendMode is ParticleBlendMode.Add or ParticleBlendMode.AlphaAdd)
-                { Ray = ray, Normal = normal, ScreenZAligned = upright, RotationDegrees = anchored || streak || screenVelocity ? 0 : rotation, RadiusKeys = animated ? keys : [],
+                !e.IsDistortion && !e.BlackMeshMask && e.BlendMode is ParticleBlendMode.Add or ParticleBlendMode.AlphaAdd)
+                { Ray = ray, Normal = normal, ScreenZAligned = upright, RotationDegrees = anchored || streak || screenVelocity || radialCard ? 0 : rotation, RadiusKeys = animated ? keys : [],
+                    RadialHeading = radialCard,
                     OrientToScreenVelocity = screenVelocity,
                     AnchoredTrailLimit = anchored ? spawn.RadiusMax + spawn.SpeedMax * timing.MaxLifespan : 0,
                     Refraction = e.IsDistortion ? e.DistortionStrength : 0,
                     VelocityStretch = streak && SpeedStreak(e) ? e.DirectionVelocityScale / scale : 0,
-                    BirthRoll = (mesh != null || billboard) && roll.Min != roll.Max ? roll : null,
-                    FollowRotation = follow && e.FollowOrientation,
+                    BirthRoll = (mesh != null || billboard || planarRoll) && roll.Min != roll.Max ? roll : null,
+                    FollowRotation = (follow || normal != null && !isRay && !streak) && e.FollowOrientation,
                     ReleaseWindow = follow ? ReleaseWindow(e) : null,
-                    GroundHeading = planar && e.LocalOrientation,
-                    LocalPlacement = e.LocalOrientation && (native || planar || mesh != null),
+                    GroundHeading = planar && (e.LocalOrientation || e.FollowOrientation),
+                    LocalPlacement = e.LocalOrientation && (native || planar || mesh != null || follow || e.FollowOrientation),
                     FollowOrigin = follow, AspectSheet = aspect,
-                    Premultiplied = e.BlendMode == ParticleBlendMode.PremultipliedAlpha,
+                    Premultiplied = !e.IsDistortion && e.BlendMode == ParticleBlendMode.PremultipliedAlpha,
                     TintKeys = tints,
                     HeightRange = height.Length == 0 ? (1, 1) : (height.Min(k => k.Scale), height.Max(k => k.Scale)),
-                    SpinDegrees = mesh != null ? SpinRange(e.BirthRotationVelocity, meshAxis) : streak || billboard ? SpinRange(e.BirthRotationVelocity) : default,
-                    Drag = new(drag.X, drag.Z, drag.Y), WorldGravity = Convert(e.WorldAcceleration.Constant),
+                    SpinDegrees = mesh != null ? SpinRange(e.BirthRotationVelocity, meshAxis) : streak || billboard || planarRoll ? SpinRange(e.BirthRotationVelocity, rollAxis) : default,
+                    Drag = new(drag.X, drag.Z, drag.Y), WorldGravity = Convert(e.WorldAcceleration.Evaluate(0, Vector3.Lerp)),
                     Streak = streak ? keys.Select(k => (k.Time, birthSize * e.Scale.Evaluate(k.Time, Vector3.Lerp))).ToArray() : [],
                     RadiusMultipliers = multipliers, AlphaKeys = alphaKeys };
+            sprite = Channels(sprite, e, timing, scale, billboard || planarRoll, rollAxis, randomTint, randomColor);
+            if (groundSpin)
+            {
+                // At +90 pitch, SpritePlane's heading is yaw minus local roll.
+                // Sample velocity once per birth, using emitter time, not particle age.
+                var yaw = yawRange;
+                var speed = SpinRange(e.BirthRotationVelocity, 2);
+                var initial = e.BirthRotationVelocity.Evaluate(0, Vector3.Lerp).Z;
+                var phase = new[] { e.EmitterLifetime, e.ActiveDuration, e.Period }.Where(t => t > 0).DefaultIfEmpty(1).Min();
+                sprite = sprite with
+                {
+                    RotationDegrees = yaw.Min == yaw.Max ? rotation : 0,
+                    BirthRoll = yaw.Min == yaw.Max ? null : (yaw.Min - angles.Z, yaw.Max - angles.Z),
+                    SpinDegrees = (-speed.Max, -speed.Min),
+                    BirthSpinFactors = e.BirthRotationVelocity.Keys.Select(k =>
+                        (timing.Delay + phase * k.Time, k.Value.Z / initial)).ToArray()
+                };
+                notes.AppendLine($"{label} - ground yaw and local Z spin sampled at birth.");
+            }
+            if (sprite.Endpoint == 1) notes.AppendLine($"{label} - supply CP1 for the beam target.");
+            if (sprite.Endpoint == 0) notes.AppendLine($"{label} - single trail follows CP0 at its base.");
             if (angleCurves != null)
                 notes.AppendLine($"{label} - independent pitch and yaw probability curves sampled at birth, with a fixed direction over life.");
             if (ray is { Hemisphere: not 0 })
@@ -339,6 +418,7 @@ public sealed class ParticleExport
             // A translating vertical ray faces the camera around Z. Keep its
             // base in BasicMovement and bake growth into a bottom-aligned card.
             var uprightSpan = 0f;
+            (float Time, float Scale)[] heatFade = [];
             if (exportTextures && alignForward && follow && !e.UniformScale &&
                 ray is { RandomDirection: false } && ray.Axis == Vector3.UnitZ &&
                 ray.Keys.All(k => k.Size.Z == 0 && k.Size.Y > 0) &&
@@ -350,18 +430,40 @@ public sealed class ParticleExport
             if (native)
             {
                 var id = $"scb_{layers.Count + 1:000}";
-                var atlas = ScbModel.NeedsAtlas(e.Material)
+                var atlas = ScbModel.NeedsAtlas(e)
                     ? ParticleSheet.ForModel(e, (timing.Lifespan + timing.MaxLifespan) * .5f) : null;
-                var model = ScbModel.Write(e, birthSize, alignForward, id, folder, files, images, translucentModels, atlas?.ModelUv);
+                var model = ScbModel.Write(e, birthSize, alignForward, id, folder, files, images, translucentModels, atlas?.ModelUv,
+                    (timing.Lifespan + timing.MaxLifespan) * .5f);
                 if (atlas != null)
                 {
                     modelAtlases.Add(id, atlas);
                     notes.AppendLine($"{label} - {model.Frames} UV material frames sampled over particle age.");
                 }
-                if (e.BirthScale.Probabilities.Count > 0)
+                var dynamicSize = e.UniformScale && e.BirthScale.Keys.Count > 0;
+                if (!dynamicSize && e.BirthScale.Probabilities.Count > 0)
                     notes.AppendLine($"{label} - mesh birth size uses the median of each random scale channel.");
-                sprite = sprite with { Model = model, RadiusKeys = [], RadiusMultipliers = [],
+                sprite = sprite with { Model = model with { ScaleFromRadius = dynamicSize }, RadiusKeys = [], RadiusMultipliers = [],
                     RotationDegrees = 0, BirthRoll = null, SpinDegrees = default };
+                var phase = new[] { e.EmitterLifetime, e.ActiveDuration, e.Period }.Where(t => t > 0).DefaultIfEmpty(1).Min();
+                (float Time, float Scale)[] BirthCurve(ParticleCurve<Vector3> curve, Func<Vector3, float> value) =>
+                    curve.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1).Append(0f).Append(1f).Distinct().Order()
+                        .Select(t => (timing.Delay + t * phase, value(curve.Evaluate(t, Vector3.Lerp)))).ToArray();
+                if (dynamicSize)
+                {
+                    sprite = sprite with
+                    {
+                        BirthRadii = BirthCurve(e.BirthScale, v => v.X * scale * sizeMultiplier),
+                        RadiusMultipliers = multipliers, RadiusKeys = keys
+                    };
+                    notes.AppendLine($"{label} - uniform mesh size sampled at emission, then scaled by particle age.");
+                }
+                if (HasBirthHeight(e))
+                {
+                    // The spawn initializer already includes the first offset.
+                    var initial = e.EmitOffset.Evaluate(0, Vector3.Lerp).Y;
+                    sprite = sprite with { BirthHeights = BirthCurve(e.EmitOffset, v => (v.Y - initial) * scale) };
+                    notes.AppendLine($"{label} - vertical mesh offset sampled at emission.");
+                }
                 image = e.Texture;
                 notes.AppendLine($"{label} - {model.Path}, {e.Scb!.Length / 3} triangles, animated XYZ scale and opacity, " +
                     (translucentModels ? $"{e.BlendMode} with depth prepass disabled." : "original mesh material."));
@@ -375,7 +477,8 @@ public sealed class ParticleExport
                 var ageErosion = m.Drive is { Keys.Count: 2 } drive && m.Erosion == null &&
                     drive.Keys[0] == new ParticleKey<float>(0, 0) && drive.Keys[1] == new ParticleKey<float>(1, 1) &&
                     m.Mixer.Keys.Count == 0 && m.Mixer.Constant == Vector4.UnitW && m.Width >= 1;
-                var animatedTexture = uprightSpan > 0 || mesh is { Animated: true } || subtract || (aspect && (!planar || e.Scale.Keys.Count > 1)) || m.Lookup?.Image != null || (m.Drive != null && !ageErosion) ||
+                var animatedTexture = uprightSpan > 0 || mesh is { Animated: true } || subtract ||
+                    (aspect && (e.Scale.Keys.Count > 1 && !(bakeYaw && e.UniformScale) || m.Drive != null)) || m.Lookup?.Image != null || (m.Drive != null && !ageErosion) ||
                     m.BaseUv.Complex || (m.Mult?.Image != null && (m.MultUv.Complex || m.MultGrid != Vector2.One)) ||
                     (e.FrameCount > 1 && e.FrameRate > 0);
                 var useSheet = aspect || OutwardDebris(e) || mesh != null || e.IsDistortion || animatedTexture || (e.RandomStartFrame && e.FrameCount > 1);
@@ -386,7 +489,7 @@ public sealed class ParticleExport
                 if (useSheet)
                 {
                     var id = $"sprite_sheet_{sheets.Count + 1:000}";
-                    var sheet = new ParticleSheet(e, life, alphaInRgb, animatedTexture, aspect || uprightSpan > 0, subtract, bakeRoll, anchored, alignForward && planar, uprightSpan)
+                    var sheet = new ParticleSheet(e, life, alphaInRgb, animatedTexture, aspect || uprightSpan > 0, subtract, bakeRoll, anchored, alignForward && planar, uprightSpan, growth)
                     {
                         // The forward conversion maps this -X normal to -Y.
                         // Correct the card's in-plane axes without moving its center.
@@ -395,13 +498,35 @@ public sealed class ParticleExport
                     };
                     if (sheet.ClockwiseMesh)
                         notes.AppendLine($"{label} - XZ mesh projection turned 90 degrees clockwise about its center.");
-                    sheets.Add(id, sheet);
-                    files.Add(id + ".mks", sheet.Manifest(id));
-                    files.Add(id + ".vtex", Vtex.FromPng($"{textureFolder}/{id}.mks", linear: e.IsDistortion));
-                    sprite = sprite with { Texture = $"{textureFolder}/{id}.vtex", AnimatedSheet = animatedTexture,
-                        SequenceCount = sheet.Sequences };
-                    image = anchored && sheet.FrameCount == 1 ? sheet.Render(0) : source;
-                    notes.AppendLine($"{id}.vtex · {sheet.Sequences} sequences × {sheet.FramesPerSequence} frames · {label}");
+                    if (e.CanDistort && sprite.AlphaKeys.Count == 0) heatFade = sheet.HeatFade();
+                    if (heatFade.Length > 0)
+                    {
+                        id = $"heat_normal_{layers.Count + 1:000}";
+                        images.Add(id + ".png", sheet.Render(0, omitLookup: true));
+                        files.Add(id + ".vtex", Vtex.FromPng($"{textureFolder}/{id}.png", linear: true));
+                        sprite = sprite with { Texture = $"{textureFolder}/{id}.vtex", HeatRefraction = true };
+                        image = source;
+                        notes.AppendLine($"{label} - static heat normal with particle-age opacity.");
+                    }
+                    else
+                    {
+                        sheets.Add(id, sheet);
+                        files.Add(id + ".mks", sheet.Manifest(id));
+                        files.Add(id + ".vtex", Vtex.FromPng($"{textureFolder}/{id}.mks", linear: e.IsDistortion));
+                        sprite = sprite with { Texture = $"{textureFolder}/{id}.vtex", AnimatedSheet = animatedTexture,
+                            SequenceCount = sheet.Sequences };
+                        if (growth != null)
+                        {
+                            sprite = sprite with
+                            {
+                                BirthRadii = growth.Radii.Select(k => (k.Time, k.Scale * sprite.Radius)).ToArray(),
+                                SequenceWindow = (timing.Delay, timing.Duration)
+                            };
+                            notes.AppendLine($"{label} - emitter-age radius with {sheet.Sequences} birth aspect samples.");
+                        }
+                        image = anchored && sheet.FrameCount == 1 ? sheet.Render(0) : source;
+                        notes.AppendLine($"{id}.vtex · {sheet.Sequences} sequences × {sheet.FramesPerSequence} frames · {label}");
+                    }
                 }
                 else
                 {
@@ -423,6 +548,8 @@ public sealed class ParticleExport
             if (image == null) notes.AppendLine($"{label} · stock glow ({(exportTextures ? "missing or invalid texture" : "texture export off")})");
             // Bake in source time. Sheets and curves already follow normalized age.
             var output = sprite.Stretch(durationScale);
+            // The preview samples the original lookup itself.
+            if (heatFade.Length > 0) output = output with { AlphaKeys = heatFade };
             if (uprightSpan > 0 && image != null)
             {
                 var half = uprightSpan * scale * .5f;
@@ -438,10 +565,10 @@ public sealed class ParticleExport
             if (bakeRoll && image != null)
             {
                 // Each random sequence carries one fixed angle for its full life.
-                output = output with { BirthRoll = null };
-                notes.AppendLine($"{label} - eight angled sequences selected at birth.");
+                output = output with { BirthRoll = null, RollDistribution = [] };
+                notes.AppendLine($"{label} - {sprite.SequenceCount} angled sequences selected at birth.");
             }
-            if (e.BlendMode == ParticleBlendMode.Subtract)
+            if (!e.IsDistortion && e.BlendMode == ParticleBlendMode.Subtract)
             {
                 output = output with { DarkeningMask = image != null, Color = new(Vector3.Zero, sprite.Color.W), TintKeys = [] };
                 if (image == null) sprite = sprite with { Color = output.Color, TintKeys = [] };
@@ -470,8 +597,9 @@ public sealed class ParticleExport
             }
             // Resolve the shared origin after all layers, including ones that
             // precede the reference strip. Preview sprites are still Y-up.
-            layers.Add((file, e.RenderPass, timing.Stretch(durationScale), output, alignForward ? system : null,
-                start => PreviewEmitter(e, timing, Shift(sprite, Vector3.UnitY * start), image, angles, birthSize)));
+            layers.Add((file, e.RenderPass, timing.Stretch(durationScale), output, system, e, alignForward,
+                (start, count) => PreviewEmitter(e, timing with { Burst = count }, Shift(sprite, Vector3.UnitY * start), image, angles, birthSize, scale,
+                    liveChildren.GetValueOrDefault(file))));
 
             notes.AppendLine($"{file}  ←  {label} · {(native ? "3D model" : sprite.Orientation)} · {output.Spawn.Geometry} · velocity {output.Spawn.VelocityMin} to {output.Spawn.VelocityMax} · radial {output.Spawn.SpeedMin} to {output.Spawn.SpeedMax} · drag {output.Drag}");
         }, durationScale, exportTextures, exportModels);
@@ -486,17 +614,112 @@ public sealed class ParticleExport
         {
             Spawn = sprite.Spawn with { PositionMin = sprite.Spawn.PositionMin + delta, PositionMax = sprite.Spawn.PositionMax + delta }
         };
+        // A child VPCF may be shared. Only nest unambiguous, acyclic links,
+        // so a shared layer never gets two conflicting event modes.
+        var parents = new Dictionary<string, string>();
+        var schedules = layers.ToDictionary(l => l.File, l => l.Timing);
+        var birthOffsets = new Dictionary<string, float>();
+        if (children)
+        {
+            foreach (var layer in layers.Where(l => !ReferenceEquals(l.Owner, root)))
+            {
+                var sources = layers.Where(l => l.Emitter.Children.Any(c => ReferenceEquals(c.System, layer.Owner))).ToArray();
+                if (sources.Length == 1 && ReferenceEquals(sources[0].Owner, root) &&
+                    sources[0].Emitter.Primitive != ParticlePrimitive.NonRenderable &&
+                    CanFollowParent(sources[0].Emitter, sources[0].Timing, layer.Emitter, layer.Timing) &&
+                    layer.Sprite.Spawn.Geometry == SpawnGeometry.Box && layer.Sprite.BirthRadii.Count == 0 &&
+                    layer.Sprite.BirthHeights.Count == 0 && layer.Sprite.SequenceWindow == null)
+                {
+                    var driver = sources[0];
+                    var window = layer.Timing.Duration > 0 ? Math.Min(driver.Timing.Lifespan, layer.Timing.Duration) : driver.Timing.Lifespan;
+                    parents.Add(layer.File, driver.File);
+                    schedules[layer.File] = layer.Timing with { Delay = driver.Timing.Delay, Duration = window };
+                    if (!liveChildren.TryGetValue(driver.File, out var systems))
+                        liveChildren[driver.File] = systems = new(ReferenceEqualityComparer.Instance);
+                    if (!systems.TryGetValue(layer.Owner, out var nested))
+                        systems[layer.Owner] = nested = [];
+                    nested.Add(layer.Preview(0, 0));
+                    notes.AppendLine($"{layer.File} - continuous births along {driver.File} from {driver.Timing.Delay:R}s for {window:R}s.");
+                    continue;
+                }
+                // Event receivers fire immediately. For a single synchronized burst
+                // at CP0 we can instead start the child collection at parent birth.
+                // This preserves its own delay and collection-age curves.
+                if (sources.Length == 1 && ReferenceEquals(sources[0].Owner, root) &&
+                    CanScheduleDelayedBirth(sources[0].Emitter, sources[0].Timing, layer.Emitter, layer.Timing) &&
+                    sources[0].Sprite.Spawn is { Geometry: SpawnGeometry.Box } origin &&
+                    origin.PositionMin == Vector3.Zero && origin.PositionMax == Vector3.Zero &&
+                    (!sources[0].Local || origins.GetValueOrDefault(root) == 0))
+                {
+                    var trigger = sources[0].Timing;
+                    birthOffsets[layer.File] = trigger.Delay;
+                    schedules[layer.File] = layer.Timing with { Burst = trigger.Burst * layer.Timing.Burst };
+                    notes.AppendLine($"{layer.File} - scheduled from {sources[0].File} at {trigger.Delay:R}s plus {layer.Timing.Delay:R}s child delay.");
+                    continue;
+                }
+                if (sources.Length != 1 || !CanReceiveEvent(layer.Emitter, layer.Timing) ||
+                    layer.Sprite.Spawn.Geometry != SpawnGeometry.Box || layer.Sprite.Ray != null ||
+                    !CertainTrigger(sources[0].Emitter))
+                {
+                    notes.AppendLine($"{layer.File} - shared, probabilistic or unsupported child uses system timing.");
+                    continue;
+                }
+                var source = sources[0];
+                var ancestor = source.File;
+                while (parents.TryGetValue(ancestor, out var next)) ancestor = next;
+                if (ancestor == layer.File) continue;
+                parents.Add(layer.File, source.File);
+                var eventType = source.Emitter.EmitOnDeath ? "PARTICLE_EVENT_TYPE_MASK_KILLED" : "PARTICLE_EVENT_TYPE_MASK_SPAWNED";
+                var timing = schedules[source.File];
+                // The export preview is flat, so it also needs the start time
+                // of live birth events. Only root links use this offset in KV3.
+                if (!source.Emitter.EmitOnDeath && timing is { Burst: > 0, Rate: 0, Restart: 0 })
+                    birthOffsets[layer.File] = birthOffsets.GetValueOrDefault(source.File) + timing.Delay;
+                var budget = Math.Clamp((double)timing.Burst * timing.ParentCapacity +
+                    Math.Ceiling(timing.Rate * layer.Timing.MaxLifespan), 1, 65535);
+                schedules[layer.File] = layer.Timing with { ParentEvent = eventType, ParentCapacity = (int)budget };
+                notes.AppendLine($"{layer.File} - {eventType} from {source.File} at parent position.");
+            }
+        }
         foreach (var layer in layers)
         {
             var background = darkBackground && layer.Pass == firstPass;
-            var start = layer.LocalSystem is {} owner ? origins.GetValueOrDefault(owner) : 0;
+            var start = layer.Local ? origins.GetValueOrDefault(layer.Owner) : 0;
             var placed = Shift(layer.Sprite, -Vector3.UnitX * start);
-            preview.Add(layer.Preview(start));
-            files.Add(layer.File, layer.Timing.ToVpcf(placed, sortByPass ? layer.Pass : null, background));
+            var schedule = schedules[layer.File] with
+            {
+                Children = layers.Where(l => parents.GetValueOrDefault(l.File) == layer.File)
+                    .OrderBy(l => l.Pass).Select(l => $"{particleFolder}/{l.File}").ToArray()
+            };
+            if (layer.Emitter.Primitive == ParticlePrimitive.NonRenderable)
+                placed = placed with { Hidden = true };
+            else if (parents.ContainsKey(layer.File) && schedule.Rate > 0)
+                placed = placed with { Spawn = placed.Spawn with { FromLiveParent = true } };
+            else
+            {
+                var previewCount = schedule.ParentEvent != null && birthOffsets.ContainsKey(layer.File)
+                    ? (int)Math.Min(65535, (long)schedule.Burst * schedule.ParentCapacity) : schedule.Burst;
+                var emitter = layer.Preview(start, previewCount);
+                emitter.StartDelay += birthOffsets.GetValueOrDefault(layer.File) / durationScale;
+                preview.Add(emitter);
+            }
+            // Apply the one-time delay to the parent link so restarts don't
+            // repeat it or restart before the first burst has even fired.
+            if (schedule.Restart > 0 && schedule.Delay > 0)
+                schedule = schedule with
+                {
+                    LifetimeSeconds = schedule.LifetimeSeconds.Select(k => (k.Time - schedule.Delay, k.Scale)).ToArray(),
+                    Delay = 0
+                };
+            files.Add(layer.File, schedule.ToVpcf(placed, sortByPass ? layer.Pass : null, background));
             if (background) notes.AppendLine($"{layer.File} - background pass {firstPass}, minimum depth sort bias +20.");
         }
-        var links = layers.OrderBy(l => l.Pass).Select(l =>
-            $"        {{ m_ChildRef = resource:\"{particleFolder}/{l.File}\" }}").ToArray();
+        var links = layers.Where(l => !parents.ContainsKey(l.File)).OrderBy(l => l.Pass).Select(l =>
+        {
+            var offset = birthOffsets.GetValueOrDefault(l.File) + (l.Timing.Restart > 0 ? l.Timing.Delay : 0);
+            var delay = offset > 0 ? FormattableString.Invariant($" m_flDelay = {offset:R}") : "";
+            return $"        {{ m_ChildRef = resource:\"{particleFolder}/{l.File}\"{delay} }}";
+        }).ToArray();
         if (sortByPass)
             notes.AppendLine("Render passes, back to front: " + string.Join(", ", layers.OrderBy(l => l.Pass)
                 .Select(l => $"{l.Pass} ({l.File})")));
@@ -516,10 +739,10 @@ public sealed class ParticleExport
                 $"Open {particleFolder}/main.vpcf.\n" +
                 (images.Count + sheets.Count + modelAtlases.Count == 0 ? "" : $"Texture sources in {textureFolder}/\n") +
                 (modelAtlases.Count == 0 ? "" : $"{modelAtlases.Count} animated model atlases in {textureFolder}/\n") +
-                $"{images.Count} static textures and {sheets.Count} animated sheets. Stationary rays sample full-sphere and vertical fan directions at birth and approximate animated base offset from the shortest and longest trail lengths. Sprite radius and opacity follow particle age. Velocity streaks animate RGB and height and approximate local X spin as roll. Bound camera sprites follow CP0 and animate RGB. Camera sprites support birth roll and spin. Other RGB and orientation curves may be sampled at midlife. " +
-                "Drag is sampled at emitter start. Velocity streaks with unequal damping on moving axes use per-axis forces. " +
-                "Spawn and velocity ranges are uniform approximations. Bound camera sprites can bake aspect changes into texture sheets. CP0 can supply rotation for fully bound camera sprites. Bone attachment is omitted. " +
-                "Included child systems start alongside the parent. No per-particle triggers.\n\n" +
+                $"{images.Count} static textures and {sheets.Count} animated sheets. Stationary rays sample full-sphere and vertical fan directions at birth and approximate animated base offset from the shortest and longest trail lengths. Sprite radius and opacity follow particle age. Velocity streaks animate RGB and height and approximate local X spin as roll. Bound camera sprites follow CP0 and animate RGB. Camera sprites support birth roll and spin. RGB follows normalized particle age. Unsupported orientation axes may be sampled at midlife. " +
+                "Drag is sampled at emitter start. Independent moving axes use per-axis forces where scratch velocity is available. " +
+                "Spawn and velocity ranges are uniform approximations. Quad aspect changes use texture sheets. CP0 supplies binding and CP1 supplies beam targets. Bone attachment is omitted. " +
+                "Supported child bursts use parent events. Continuous trails sample a live parent. See layer notes for timing fallbacks.\n\n" +
                 notes + "\n" + analysis
         };
         if (layers.Count > 0) package.Add("main.vpcf", rootText);
@@ -584,7 +807,6 @@ public sealed class ParticleExport
             previous = value;
         }
         if (points.All(k => k.Scale == 1)) return [];
-        if (!ray && points.Count > 2) return [(0, points.Min(k => k.Scale)), (1, points.Max(k => k.Scale))];
         return points.ToArray();
     }
 
@@ -638,6 +860,8 @@ public sealed class ParticleExport
                     ? (ring.Min + Vector3.UnitZ * 90, ring.Max + Vector3.UnitZ * 90) : null
             },
             Gravity = Turn(sprite.Gravity),
+            RandomAcceleration = TurnChannels(sprite.RandomAcceleration, true),
+            DragFactors = TurnChannels(sprite.DragFactors, false),
             Drag = Vector3.Abs(Turn(sprite.Drag)),
             Normal = sprite.Normal is {} n ? Turn(new(Snap(n.X), Snap(n.Y), Snap(n.Z))) : null,
             RotationDegrees = !bakedHeading && sprite.Normal == Vector3.UnitZ
@@ -649,7 +873,7 @@ public sealed class ParticleExport
     internal static (float Start, float End)? ReleaseWindow(ParticleEmitterDefinition e)
     {
         var keys = e.BindWeight.Keys;
-        if ((!GroundQuad(e) && e.Scb == null && e.Mesh == null) || keys.Count < 2 || keys[0].Value != 1 ||
+        if (keys.Count < 2 || keys[0].Value != 1 ||
             e.BindWeight.Probabilities.Count != 0) return null;
         int i = 1;
         while (i < keys.Count && keys[i].Value == 1) i++;
@@ -658,13 +882,9 @@ public sealed class ParticleExport
     }
 
     internal static bool FollowsOrigin(ParticleEmitterDefinition e) =>
-        (DirectedShell(e) || GroundQuad(e) || e.Scb != null || e.Mesh != null ||
-        (e.Primitive == ParticlePrimitive.Ray && e.BirthRotation.Constant.X == -90 && e.BirthVelocity.Constant.Y != 0) ||
-        (e.Primitive is ParticlePrimitive.CameraQuad or ParticlePrimitive.CameraUnitQuad &&
-        ParticleAudit.SourceType(e) is "CameraQuad" or "CameraUnitQuad")) &&
-        !e.GroundPlane && e.BindWeight.Constant == 1 &&
-        (e.BindWeight.Keys.All(k => k.Value == 1) || ReleaseWindow(e) != null) &&
-        e.BindWeight.Probabilities.Count == 0;
+        e.BindWeight.Probabilities.Count == 0 &&
+        (ReleaseWindow(e) != null || e.BindWeight.Evaluate(0, float.Lerp) is > 0 and <= 1 &&
+            e.BindWeight.Keys.All(k => k.Value == e.BindWeight.Keys[0].Value));
 
     internal static float? ContainedDrag(ParticleEmitterDefinition e, SpawnDistribution spawn, Emission timing, float scale)
     {
@@ -678,28 +898,97 @@ public sealed class ParticleExport
         return field.Center.Length() + reach <= field.Radius ? field.Strength : null;
     }
 
+    internal static bool HasBirthHeight(ParticleEmitterDefinition e) =>
+        e.EmitRotations.Length == 0 && e.Shape == ParticleSpawnShape.Point && e.EmitOffset.Keys.Count > 1 &&
+        e.EmitOffset.Keys.All(k => k.Value.X == e.EmitOffset.Keys[0].Value.X && k.Value.Z == e.EmitOffset.Keys[0].Value.Z) &&
+        (e.EmitOffset.Probabilities.ElementAtOrDefault(1) is not {} p ||
+            (p.Keys.Count == 0 ? p.Constant == 1 : p.Keys.All(k => k.Value == 1)));
+
+    internal static bool HasGroundSpin(ParticleEmitterDefinition e) =>
+        e.Primitive == ParticlePrimitive.ArbitraryQuad && !e.DirectionOriented && !e.GroundPlane &&
+        e.Mesh == null && e.Scb == null && !UprightFan(e) && FixedBirthAngles(e).X == 90 &&
+        e.BirthRotation.Keys.Count == 0 && e.Rotation.Keys.Count == 0 && e.Rotation.Constant == Vector3.Zero &&
+        e.BirthRotation.Probabilities.Select((p, i) => p.Keys.Count <= (i == 1 ? 2 : 0)).All(ok => ok) &&
+        e.BirthRotationVelocity.Evaluate(0, Vector3.Lerp) is { X: 0, Y: 0, Z: not 0 } &&
+        e.BirthRotationVelocity.Keys.All(k => k.Value.X == 0 && k.Value.Y == 0) &&
+        e.BirthRotationVelocity.Probabilities.ElementAtOrDefault(2) is not { Keys.Count: > 2 };
+
+    // On a fixed XY card the Z channel is roll about the plane normal.
+    // Pitched ground cards have their own yaw convention and baked heading.
+    internal static bool HasPlanarRoll(ParticleEmitterDefinition e) =>
+        e.Primitive == ParticlePrimitive.ArbitraryQuad && !e.DirectionOriented && !e.GroundPlane &&
+        !UprightFan(e) && e.Mesh == null && e.Scb == null &&
+        Math.Abs(e.BirthRotation.Constant.X % 180) != 90 &&
+        e.BirthRotationVelocity.Constant is { X: 0, Y: 0 } &&
+        e.Rotation.Keys.All(k => k.Value.X == 0 && k.Value.Y == 0) &&
+        (e.BirthRotationVelocity.Constant.Z != 0 || e.BirthRotation.Probabilities.ElementAtOrDefault(2)?.Keys.Count > 1 ||
+            e.Rotation.Keys.Any(k => k.Value.Z != 0));
+
     internal static bool HasBillboardRoll(ParticleEmitterDefinition e) =>
         !e.GroundPlane && !e.DirectionOriented && ParticleAudit.SourceType(e) is "CameraQuad" or "CameraUnitQuad" &&
-        (e.BirthRotation.Probabilities.FirstOrDefault() is { Keys.Count: > 1 } || e.BirthRotationVelocity.Constant.X != 0);
+        (e.BirthRotation.Probabilities.FirstOrDefault() is { Keys.Count: > 1 } || e.BirthRotationVelocity.Constant.X != 0 || e.Rotation.Keys.Count > 1);
 
     internal static bool SpeedStreak(ParticleEmitterDefinition e) =>
         e.Primitive is ParticlePrimitive.CameraQuad or ParticlePrimitive.CameraUnitQuad &&
         e.DirectionVelocityScale > 0 && float.IsFinite(e.DirectionVelocityScale) &&
         e.Scale.Keys.All(k => k.Value.Y == e.Scale.Keys[0].Value.Y);
 
-    // On a League XY quad the texture's top edge lies along local +X.
-    // After a +90 degree pitch this becomes a ground footprint with yaw.
+    // An empty probability table still multiplies its channel by its constant.
+    // Leave varying distributions for the dedicated roll and ray samplers.
+    internal static Vector3 FixedBirthAngles(ParticleEmitterDefinition e)
+    {
+        var angles = e.BirthRotation.Evaluate(0, Vector3.Lerp);
+        for (int i = 0; i < Math.Min(3, e.BirthRotation.Probabilities.Count); i++)
+        {
+            var p = e.BirthRotation.Probabilities[i];
+            if (p.Keys.Count == 0) angles[i] *= p.Constant;
+        }
+        return angles;
+    }
+
+    // A directed XY quad with two quarter turns puts its X axis along
+    // motion. For a straight +Z launch the direction basis is fixed.
+    internal static bool ForwardGroundCard(ParticleEmitterDefinition e) =>
+        e.Primitive == ParticlePrimitive.ArbitraryQuad && e.DirectionOriented && !e.GroundPlane &&
+        FixedBirthAngles(e) == new Vector3(90, 90, 0) && e.Shape == ParticleSpawnShape.Point &&
+        e.EmitRotations.Length == 0 && e.BirthVelocity.Constant is { X: 0, Y: 0, Z: > 0 } &&
+        e.BirthVelocity.Keys.Count == 0 && SpinRange(e.BirthVelocity, 2).Min > 0 &&
+        e.Velocity.Constant == Vector3.Zero && e.Velocity.Keys.Count == 0 &&
+        e.Acceleration.Constant == Vector3.Zero && e.BirthAcceleration.Constant == Vector3.Zero &&
+        e.WorldAcceleration.Constant == Vector3.Zero;
+
+    // At pitch +90 the projected heading is yaw minus roll. A directed
+    // forward card instead maps texture up (+X) onto League +Z.
+    internal static float GroundYaw(ParticleEmitterDefinition e)
+    {
+        var angles = FixedBirthAngles(e);
+        return e.DirectionOriented ? -90 : angles.Y - angles.Z;
+    }
+
+    // For near-horizontal distortion cards, project the small pitch change
+    // into the age frames while keeping the refraction plane on the ground.
+    internal static bool ProjectGroundPitch(ParticleEmitterDefinition e) =>
+        e.CanDistort && e.BirthRotationVelocity.Constant is { X: not 0, Y: 0, Z: 0 } velocity &&
+        e.BirthRotationVelocity.Keys.Count == 0 && e.BirthRotationVelocity.Probabilities.Count == 0 &&
+        FixedBirthAngles(e).Z == 0 && e.ParticleLifetime.Constant > 0 &&
+        Math.Abs(velocity.X * e.ParticleLifetime.Constant) <= 1;
+
     internal static bool GroundQuad(ParticleEmitterDefinition e) =>
-        e.Primitive == ParticlePrimitive.ArbitraryQuad && !e.GroundPlane && !e.DirectionOriented &&
-        e.BirthRotation.Constant is { X: 90, Z: 0 } && e.BirthRotation.Keys.Count == 0 &&
-        e.BirthRotation.Probabilities.All(t => t.Keys.Count == 0 && t.Constant == 1) &&
+        e.Primitive == ParticlePrimitive.ArbitraryQuad && !e.GroundPlane && (!e.DirectionOriented || ForwardGroundCard(e)) &&
+        FixedBirthAngles(e).X == 90 && e.BirthRotation.Keys.Count == 0 &&
+        e.BirthRotation.Probabilities.All(t => t.Keys.Count == 0) &&
         e.Rotation.Constant == Vector3.Zero && e.Rotation.Keys.Count == 0 &&
-        e.BirthRotationVelocity.Constant == Vector3.Zero;
+        (e.BirthRotationVelocity.Constant == Vector3.Zero || ProjectGroundPitch(e));
 
     internal static bool HasAspectSheet(ParticleEmitterDefinition e)
     {
-        if (e.Texture == null || e.Mesh != null || e.Primitive == ParticlePrimitive.Ray) return false;
-        if (GroundQuad(e)) return true;
+        if (e.Texture == null || e.Mesh != null || e.Primitive is ParticlePrimitive.Ray or ParticlePrimitive.Beam or ParticlePrimitive.Trail) return false;
+        if (GroundQuad(e) || SpawnConversion.RadialGroundCard(e)) return true;
+        if (!e.UniformScale && !e.DirectionOriented && !e.IsDistortion &&
+            ParticleAudit.SourceType(e) is "CameraQuad" or "CameraUnitQuad" or "ArbitraryQuad" or "PlanarProjection" &&
+            (e.BirthScale.Constant.X != e.BirthScale.Constant.Y || e.Scale.Constant.X != e.Scale.Constant.Y ||
+             e.Scale.Keys.Any(k => k.Value.X != k.Value.Y)) &&
+            e.BirthScale.Evaluate(0, Vector3.Lerp).Y != 0) return true;
         // Velocity-aligned cards with proportional growth keep their authored
         // aspect. Their long axis follows motion in the sprite renderer.
         if (e.Primitive == ParticlePrimitive.CameraQuad && e.DirectionOriented && !e.UniformScale &&
@@ -832,37 +1121,45 @@ public sealed class ParticleExport
     }
 
     private static ParticleEmitterDefinition PreviewEmitter(ParticleEmitterDefinition source, Emission timing, Sprite sprite,
-        ParticleTextureData? image, Vector3 angles, Vector3 birthSize)
+        ParticleTextureData? image, Vector3 angles, Vector3 birthSize, float scale,
+        Dictionary<ParticleSystemDefinition, List<ParticleEmitterDefinition>>? nested)
     {
         static Vector3 YUp(Vector3 v) => new(v.X, v.Z, -v.Y);
         var mesh = image != null ? source.Mesh : null;
         var useSourceSize = sprite.Model != null || sprite.AspectSheet || mesh != null;
+        var sideways = sprite.RadialHeading && sprite.AspectSheet ? SpawnConversion.CardSideOffset(source) * scale : 0;
         return new ParticleEmitterDefinition
         {
             Name = source.Name, Rate = timing.Persistent ? timing.Burst : timing.Rate, BurstCount = timing.Persistent ? 0 : timing.Burst,
-            Primitive = sprite.Ray != null || sprite.AnchoredTrailLimit > 0 ? ParticlePrimitive.Ray : sprite.Normal == null ? ParticlePrimitive.CameraQuad : ParticlePrimitive.ArbitraryQuad,
+            Children = nested?.Select(pair => new ParticleChild(pair.Key.PathHash, 0, pair.Key.Name)
+                { System = pair.Key with { Emitters = pair.Value } }).ToArray() ?? [],
+            Primitive = sprite.Ribbon ? ParticlePrimitive.Trail : sprite.Ray != null || sprite.AnchoredTrailLimit > 0 ? ParticlePrimitive.Ray : sprite.Normal == null ? ParticlePrimitive.CameraQuad : ParticlePrimitive.ArbitraryQuad,
             Mesh = mesh, Scb = sprite.Model != null ? source.Scb : null, IsDistortion = source.IsDistortion,
             DistortionMap = source.DistortionMap, DistortionStrength = sprite.Refraction, DistortionMode = source.DistortionMode,
             GroundPlane = source.GroundPlane, RenderPass = source.RenderPass,
+            Position = new(Vector3.Zero, sprite.BirthHeights.Count == 0 ? [] : source.EmitOffset.Keys.Select(k =>
+                new ParticleKey<Vector3>(k.Time, Vector3.UnitY * ((k.Value.Y - source.EmitOffset.Keys[0].Value.Y) * scale))).ToArray()),
             FollowOrientation = sprite.FollowRotation,
             DirectionVelocityScale = sprite.VelocityStretch,
             OutwardDebris = sprite.AnchoredTrailLimit == 0 && image != null && OutwardDebris(source),
             TrailOrigin = sprite.AnchoredTrailLimit > 0 ? YUp(sprite.Spawn.PositionMin) : null,
-            BirthRotationVelocity = sprite.Streak.Count > 0 || sprite.SpinDegrees != default ? source.BirthRotationVelocity : new(Vector3.Zero),
-            BirthRotation = sprite.Model != null || mesh != null || sprite.BirthRoll != null || sprite.UsesStationaryTrail && sprite.Ray is { RandomDirection: true }
+            Rotation = sprite.RollKeys.Count > 0 || sprite.Model != null ? source.Rotation : new(Vector3.Zero),
+            BirthRotationVelocity = sprite.Model != null || sprite.RollKeys.Count > 0 || sprite.Streak.Count > 0 || sprite.SpinDegrees != default ||
+                sprite.AspectSheet && GroundQuad(source) ? source.BirthRotationVelocity : new(Vector3.Zero),
+            BirthRotation = sprite.Model != null || sprite.RollKeys.Count > 0 || mesh != null || sprite.BirthRoll != null || sprite.UsesStationaryTrail && sprite.Ray is { RandomDirection: true }
                 ? source.BirthRotation : new(angles),
             TexturePath = sprite.Texture, Texture = image,
             Material = image != null && (sprite.AnchoredTrailLimit == 0 || image == source.Texture) ? source.Material : new(),
-            AtlasColumns = sprite.AnimatedSheet || sprite.SequenceCount > 1 ? source.AtlasColumns : 1,
-            AtlasRows = sprite.AnimatedSheet || sprite.SequenceCount > 1 ? source.AtlasRows : 1,
+            AtlasColumns = sprite.Model != null || sprite.AnimatedSheet || sprite.SequenceCount > 1 ? source.AtlasColumns : 1,
+            AtlasRows = sprite.Model != null || sprite.AnimatedSheet || sprite.SequenceCount > 1 ? source.AtlasRows : 1,
             FrameCount = sprite.AnimatedSheet || sprite.SequenceCount > 1 ? source.FrameCount : 1,
             StartFrame = sprite.AnimatedSheet || sprite.SequenceCount > 1 ? source.StartFrame : 0,
             RandomStartFrame = source.RandomStartFrame && sprite.SequenceCount > 1,
             FrameRate = sprite.AnimatedSheet ? source.FrameRate : 0,
             BindWeight = sprite.FollowOrigin ? source.BindWeight : new(0),
             StartDelay = timing.Delay, EmitterLifetime = timing.Period > 0 ? 0 : timing.Duration,
-            Period = timing.Period, ActiveDuration = timing.Period > 0 ? timing.Duration : 0,
-            Loop = timing.Period > 0, SingleParticle = timing.Persistent,
+            Period = Math.Max(timing.Period, timing.Restart), ActiveDuration = timing.Period > 0 || timing.Restart > 0 ? timing.Duration : 0,
+            Loop = timing.Period > 0 || timing.Restart > 0, SingleParticle = timing.Persistent,
             ParticleLifetime = new(timing.Persistent ? -1 : timing.Lifespan, timing.LifetimeSeconds.Select(k =>
                 new ParticleKey<float>((k.Time - timing.Delay) / (timing.Duration > 0 ? timing.Duration : 1), k.Scale)).ToArray())
             {
@@ -875,14 +1172,18 @@ public sealed class ParticleExport
             PreviewSpawn = (random, index) =>
             {
                 var (position, velocity) = sprite.Spawn.Sample(random, index);
+                if (sideways != 0 && velocity.LengthSquared() > 0)
+                    position += Vector3.Cross(Vector3.Normalize(velocity), Vector3.UnitZ) * sideways;
                 return (YUp(position), YUp(velocity));
             },
             BirthAcceleration = new(YUp(sprite.Gravity)),
             WorldAcceleration = new(YUp(sprite.WorldGravity)),
             BirthDrag = new(new Vector3(sprite.Drag.X, sprite.Drag.Z, sprite.Drag.Y)),
-            DirectionOriented = sprite.Streak.Count > 0 || sprite.OrientToScreenVelocity,
+            DirectionOriented = sprite.Streak.Count > 0 || sprite.OrientToScreenVelocity || sprite.RadialHeading || ForwardGroundCard(source),
             UniformScale = useSourceSize ? source.UniformScale : !sprite.AspectSheet && sprite.Ray == null && sprite.Streak.Count == 0,
-            BirthScale = new(useSourceSize ? birthSize : sprite.Ray != null || sprite.Streak.Count > 0 ? Vector3.One : new Vector3(sprite.Radius))
+            BirthScale = new(useSourceSize ? birthSize : sprite.Ray != null || sprite.Streak.Count > 0 ? Vector3.One : new Vector3(sprite.Radius),
+                sprite.BirthRadii.Count == 0 ? [] : source.BirthScale.Keys.Select(k =>
+                    new ParticleKey<Vector3>(k.Time, k.Value * scale * source.SizeMultiplier * source.ExportSizeMultiplier)).ToArray())
             {
                 Probabilities = useSourceSize || sprite.Ray?.BirthLength != null || sprite.Ray is { HasSampledAxis: true } || sprite.Streak.Count > 0 ? source.BirthScale.Probabilities :
                     sprite.RadiusMultipliers.Count == 0 ? [] :
@@ -897,7 +1198,7 @@ public sealed class ParticleExport
                 new ParticleKey<Vector4>(k.Time, new Vector4(k.Tint, sprite.AlphaKeys.Count == 0 ? 1 : sprite.AlphaKeys[i].Scale))).ToArray() :
                 sprite.AlphaKeys.Select(k =>
                 new ParticleKey<Vector4>(k.Time, new Vector4(1, 1, 1, k.Scale))).ToArray()),
-            PreviewDarkeningMask = image != null && source.BlendMode == ParticleBlendMode.Subtract,
+            PreviewDarkeningMask = image != null && !source.IsDistortion && source.BlendMode == ParticleBlendMode.Subtract,
             BlendMode = sprite.Model != null ? source.BlendMode :
                 sprite.Premultiplied ? ParticleBlendMode.PremultipliedAlpha : sprite.Additive ? ParticleBlendMode.Add : ParticleBlendMode.Alpha
         };

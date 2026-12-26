@@ -13,6 +13,8 @@
   <ItemGroup>
     <ProjectReference Include="../LeagueVfxViewer.Source2/LeagueVfxViewer.Source2.csproj" />
     <PackageReference Include="LeagueToolkit" Version="4.1.0-beta.53" />
+    <PackageReference Include="Ww2Ogg.Core" Version="1.0.0" />
+    <PackageReference Include="NVorbis" Version="0.10.5" />
     <PackageReference Include="Silk.NET.OpenGL" Version="2.23.0" />
   </ItemGroup>
 </Project>

@@ -196,6 +196,11 @@ public sealed unsafe class SilkOpenGlViewport : HwndHost
     public void SetParticlesPaused(bool paused) => _particleSimulator.IsPaused = paused;
     public void SetParticleChildren(bool enabled) => _particleSimulator.PlayChildren = enabled;
     public void SetParticleReplay(float seconds) => _particleSimulator.ReplayInterval = seconds;
+    internal event Action ParticleReplayed
+    {
+        add => _particleSimulator.Replayed += value;
+        remove => _particleSimulator.Replayed -= value;
+    }
 
     public void CenterParticleView()
     {

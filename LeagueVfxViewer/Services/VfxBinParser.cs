@@ -45,6 +45,13 @@ internal static class VfxBinParser
             }
 
             if (emitters.Count == 0) continue;
+            if (Find(item.Properties, "transform") is BinTreeMatrix44 transform &&
+                Matrix4x4.Decompose(transform.Value, out _, out var rotation, out _) &&
+                rotation.LengthSquared() is > 1e-8f and < float.PositiveInfinity)
+            {
+                var basis = Quaternion.Normalize(rotation);
+                foreach (var emitter in emitters) emitter.SystemRotation = basis;
+            }
             var name = ReadString(Find(item.Properties, "particleName", "name")) ?? $"VFX 0x{item.PathHash:x8}";
             // These three impact overlays need a smaller footprint in both
             // renderers. Keep the indicators and the cast's other layers intact.
@@ -57,7 +64,16 @@ internal static class VfxBinParser
             if (overlay != null)
                 foreach (var emitter in emitters.Where(e => e.Name.Equals(overlay, StringComparison.OrdinalIgnoreCase)))
                     emitter.SizeMultiplier = .5f;
-            systems.Add(new ParticleSystemDefinition(name, item.PathHash, emitters));
+            // Keep the adjustment on the emitter for isolated layer exports too.
+            if (name.Equals("Jade_Pantheon_Base_Q_Melee_Strike_Empowered", StringComparison.OrdinalIgnoreCase))
+                foreach (var emitter in emitters.Where(e => e.Name.Equals("Under Glow Light", StringComparison.OrdinalIgnoreCase)))
+                    emitter.ExportSizeMultiplier = .85f;
+            systems.Add(new ParticleSystemDefinition(name, item.PathHash, emitters)
+            {
+                SoundEvents = item.Properties.Values.OfType<BinTreeString>().Select(s => s.Value)
+                    .Where(s => s.StartsWith("Play_sfx_", StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            });
         }
 
         return systems;

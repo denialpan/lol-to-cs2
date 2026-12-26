@@ -16,6 +16,7 @@ public sealed class ParticleSimulator
     public bool IsPaused { get; set; }
     public bool PlayChildren { get; set; } = true;
     public float ReplayInterval { get; set; }
+    internal event Action? Replayed;
     public float PlaybackSpeed { get; set; } = 1;
     public Vector3 AttachmentOrigin { get; set; }
     public int AttachmentJoint { get; set; } = -1;
@@ -44,7 +45,12 @@ public sealed class ParticleSimulator
         var remaining = Math.Clamp(elapsedSeconds * PlaybackSpeed, 0, 0.2f);
         while (remaining > 0)
         {
-            if (ReplayInterval > 0 && _time >= ReplayInterval) Restart();
+            if (ReplayInterval > 0 && _time >= ReplayInterval)
+            {
+                Restart();
+                Replayed?.Invoke();
+                if (IsPaused) break;
+            }
             var step = Math.Min(remaining, 1f / 60f);
             Step(step);
             remaining -= step;
@@ -163,11 +169,11 @@ public sealed class ParticleSimulator
                 state.BurstEmitted = true;
             }
 
-            if (emitter.SingleParticle || emitter.SingleDistortionPulse)
+            if (emitter.SingleParticle || emitter.SinglePulse)
             {
                 if (!state.SingleEmitted)
                 {
-                    Spawn(state, emitter.SingleDistortionPulse ? 1 : Math.Max(1, (int)emitter.Rate));
+                    Spawn(state, emitter.SinglePulse ? 1 : Math.Max(1, (int)emitter.Rate));
                     state.SingleEmitted = true;
                 }
                 continue;
@@ -193,7 +199,7 @@ public sealed class ParticleSimulator
             var anchor = Anchor(particle.State);
             particle.Origin += (anchor.Translation - particle.LastAnchor) * particle.Emitter.BindWeight.Evaluate(age, float.Lerp);
             particle.LastAnchor = anchor.Translation;
-            if (particle.Emitter.FollowOrientation) particle.Basis = RotationOf(anchor);
+            if (particle.Emitter.FollowOrientation) particle.Basis = EmitterBasis(particle.Emitter, anchor);
             particle.WorldVelocity += particle.Emitter.WorldAcceleration.Evaluate(age, Vector3.Lerp) * step;
             particle.Origin += particle.WorldVelocity * step;
             var acceleration = particle.BirthAcceleration + particle.Emitter.Acceleration.Evaluate(age, Vector3.Lerp);
@@ -246,8 +252,8 @@ public sealed class ParticleSimulator
                 State = state,
                 Origin = anchor.Translation,
                 LastAnchor = anchor.Translation,
-                Basis = emitter.LocalOrientation || emitter.FollowOrientation ? RotationOf(anchor) : Quaternion.Identity,
-                Position = launch?.Position ?? basePosition + Vector3.Transform(offset, turn),
+                Basis = EmitterBasis(emitter, anchor),
+                Position = basePosition + (launch?.Position ?? Vector3.Transform(offset, turn)),
                 Velocity = launch?.Velocity ?? Vector3.Transform(Sample(emitter.BirthVelocity), turn),
                 BirthAcceleration = Vector3.Transform(Sample(emitter.BirthAcceleration), turn),
                 BirthDrag = Vector3.Max(Vector3.Zero, Sample(emitter.BirthDrag)),
@@ -281,6 +287,11 @@ public sealed class ParticleSimulator
                 if (_emitters.Count >= 2048) return;
                 var duration = nested.EmitterLifetime > 0 ? nested.EmitterLifetime :
                     emitter.EmitOnDeath ? 10f : particle.Lifetime;
+                // A live trail stops producing points when its moving source
+                // expires. Already emitted points keep their own lifetimes.
+                if (!emitter.EmitOnDeath && nested.Rate > 0 && !nested.SingleParticle &&
+                    child.Emitters.Any(e => !e.Disabled && e.Primitive == ParticlePrimitive.Trail))
+                    duration = Math.Min(duration, particle.Lifetime - nested.StartDelay);
                 _emitters.Add(new EmitterState(nested, child)
                 {
                     Source = particle, Parent = particle.State, Start = _time,
@@ -304,6 +315,12 @@ public sealed class ParticleSimulator
         return Attachment == ParticleAttachment.Caster && (uint)joint < JointWorld.Length
             ? JointWorld[joint] : Matrix4x4.CreateTranslation(AttachmentPosition());
     }
+
+    // The authored frame is local to the effect. Only the additional attachment
+    // rotation depends on the emitter's local/follow flags.
+    private static Quaternion EmitterBasis(ParticleEmitterDefinition emitter, Matrix4x4 anchor) =>
+        emitter.LocalOrientation || emitter.FollowOrientation
+            ? RotationOf(anchor) * emitter.SystemRotation : emitter.SystemRotation;
 
     private static Quaternion RotationOf(Matrix4x4 transform) =>
         Matrix4x4.Decompose(transform, out _, out var rotation, out _) && rotation.LengthSquared() > 1e-8f

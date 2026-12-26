@@ -5,6 +5,24 @@ namespace LeagueVfxViewer.Source2;
 public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vector3 Scale)> Keys, bool Translucent,
     int Frames, IReadOnlyList<(float Min, float Max)> Rotation)
 {
+    public IReadOnlyList<(float Time, Vector3 Degrees)> RotationKeys { get; init; } = [];
+    public (float Min, float Max)? YawSpeed { get; init; }
+    public bool ScaleFromRadius { get; init; }
+    private (float Min, float Max)? BirthYaw => YawSpeed ??
+        (RotationKeys.Count == 0 && Rotation.Count == 3 && Rotation[1].Min != Rotation[1].Max ? Rotation[1] : null);
+
+    // Models do not run the sprite roll operator. Use its speed channel to
+    // retain one random draw per particle instead of sampling in the renderer.
+    internal string YawInitializer => BirthYaw is {} range ? $$"""
+        { _class = "C_INIT_InitFloat" m_nOutputField = 5 m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+          m_InputValue = {{Sprite.UniformInput(range.Min, range.Max, 32)}} },
+        """ : "";
+    internal string YawOperators => YawSpeed == null ? "" : $$"""
+        { _class = "C_OP_SetFloat" m_nOutputField = 5 m_nSetMethod = "PARTICLE_SET_SCALE_INITIAL_VALUE"
+          m_InputValue = { m_nType = "PF_TYPE_PARTICLE_AGE" } },
+        { _class = "C_OP_SetFloat" m_nOutputField = 5 m_nSetMethod = "PARTICLE_SET_ADD_TO_CURRENT_VALUE"
+          m_InputValue = {{Sprite.AgeCurve(RotationKeys.Select(k => (k.Time, k.Degrees.Y)).ToArray())}} },
+        """;
     public const string FrameAttribute = "$FRAME";
 
     internal string FrameOperator => Frames == 0 ? "" : $$"""
@@ -15,13 +33,19 @@ public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vecto
 
     internal string Fields()
     {
-        string Axis(int axis) => Sprite.AgeCurve(Keys.Select(k => (k.Time, k.Scale[axis])).ToArray());
+        string Axis(int axis) => ScaleFromRadius
+            ? """{ m_nType = "PF_TYPE_PARTICLE_FLOAT" m_nScalarAttribute = 3 }"""
+            : Sprite.AgeCurve(Keys.Select(k => (k.Time, k.Scale[axis])).ToArray());
         string Angle(int axis)
         {
+            if (axis == 1 && BirthYaw != null)
+                return """{ m_nType = "PF_TYPE_PARTICLE_FLOAT" m_nScalarAttribute = 5 }""";
+            if (RotationKeys.Count > 0)
+                return Sprite.AgeCurve(RotationKeys.Select(k => (k.Time, k.Degrees[axis])).ToArray());
             var (min, max) = Rotation[axis];
             return min == max ? Sprite.AgeCurve([(0, min)]) : Sprite.UniformInput(min, max, 31 + axis);
         }
-        var orientation = Rotation.Count == 0 ? "" : $$"""
+        var orientation = Rotation.Count == 0 && RotationKeys.Count == 0 ? "" : $$"""
             m_vecLocalRotation = { m_nType = "PVEC_TYPE_FLOAT_COMPONENTS"
                 m_FloatComponentX = {{Angle(0)}}
                 m_FloatComponentY = {{Angle(1)}}
@@ -51,18 +75,23 @@ public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vecto
 }
 
 // Values are already in Source 2 coordinates and units.
-public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Color, float Radius, bool Additive)
+public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Color, float Radius, bool Additive)
 {
+    public bool Hidden { get; init; }
     public ModelRenderer? Model { get; init; }
     public string Texture { get; init; } = "materials/particle/particle_glow_01.vtex";
     public SpriteTexture? BaseLayer { get; init; }
     public SpriteTexture? MultLayer { get; init; }
     public bool AnimatedSheet { get; init; }
     public int SequenceCount { get; init; } = 1;
+    public (float Start, float Duration)? SequenceWindow { get; init; }
+    public IReadOnlyList<(float Time, float Scale)> BirthRadii { get; init; } = [];
+    public IReadOnlyList<(float Time, float Scale)> BirthHeights { get; init; } = [];
     public bool DarkeningMask { get; init; }
     public bool Premultiplied { get; init; }
     public (float Start, float End)? ReleaseWindow { get; init; }
     public bool GroundHeading { get; init; }
+    public bool RadialHeading { get; init; }
     public bool LocalPlacement { get; init; }
     public bool FollowRotation { get; init; }
     public (float Min, float Max)? BirthRoll { get; init; }
@@ -74,11 +103,13 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
     public IReadOnlyList<(float Time, Vector3 Tint)> TintKeys { get; init; } = [];
     public (float Min, float Max) HeightRange { get; init; } = (1, 1);
     public (float Min, float Max) SpinDegrees { get; init; }
+    public IReadOnlyList<(float Time, float Scale)> BirthSpinFactors { get; init; } = [];
     public float AlphaRef { get; init; }
     public bool AgeErosion { get; init; }
     public float Softness { get; init; }
     // A null normal denotes a camera-facing billboard. World normals are Z-up.
     public float Refraction { get; init; }
+    public bool HeatRefraction { get; init; }
     public Vector3? Normal { get; init; }
     public float RotationDegrees { get; init; }
     public bool ScreenZAligned { get; init; }
@@ -110,14 +141,47 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
         { m_nType = "PF_TYPE_RANDOM_UNIFORM" m_nMapType = "PF_MAP_TYPE_DIRECT" m_flRandomMin = {{min:R}} m_flRandomMax = {{max:R}} m_nRandomSeed = {{seed}} }
         """);
 
+    private static string AtBirth(int field, IReadOnlyList<(float Time, float Scale)> keys) => $$"""
+        { _class = "C_INIT_InitFloat" m_nOutputField = {{field}} m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+          m_InputValue = {{Curve(keys, """m_nType = "PF_TYPE_COLLECTION_AGE" """)}} },
+        """;
+
+    private string SequenceInitializer()
+    {
+        if (SequenceCount <= 1) return "";
+        if (SequenceWindow is not {} window)
+            return $"{{ _class = \"C_INIT_RandomSequence\" m_nSequenceMin = 0 m_nSequenceMax = {SequenceCount - 1} }},";
+        // Select the nearest authored aspect once, then let the texture
+        // sequence advance independently over normalized particle age.
+        var keys = new List<(float, float)> { (window.Start, 0) };
+        for (int i = 1; i < SequenceCount; i++)
+        {
+            var t = window.Start + window.Duration * (i - .5f) / (SequenceCount - 1);
+            var previous = t - window.Duration * .0001f;
+            if (previous > keys[^1].Item1) keys.Add((previous, i - 1));
+            if (t > keys[^1].Item1) keys.Add((t, i));
+        }
+        keys.Add((window.Start + window.Duration, SequenceCount - 1));
+        return AtBirth(9, keys);
+    }
+
     private string RadiusInitializer()
     {
+        if (BirthRadii.Count > 0)
+        {
+            var size = AtBirth(3, BirthRadii);
+            if (RadiusMultipliers.Count == 0) return size;
+            return size + "\n" + $$"""
+                { _class = "C_INIT_InitFloat" m_nOutputField = 3 m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE"
+                  m_InputValue = {{UniformInput(RadiusMultipliers.Min(k => k.Scale), RadiusMultipliers.Max(k => k.Scale), 3)}} },
+                """;
+        }
         if (RadiusMultipliers.Count == 0) return "";
         // Use actual world-space radii at birth. A normalized 0..1 input
         // leaves sub-unit sprites if the editor drops the random remap.
         var maximum = Radius * RadiusMultipliers.Max(k => k.Scale);
         var input = UniformInput(Radius * RadiusMultipliers.Min(k => k.Scale), maximum, 3);
-        if (Ray != null && RadiusMultipliers.Count > 2 && maximum > 0)
+        if (RadiusMultipliers.Count > 2 && maximum > 0)
         {
             // Keep the random input in radius units even if the editor removes
             // the remap. Map the draw through the authored width distribution.
@@ -168,11 +232,19 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
 
     public Sprite Stretch(float factor) => factor == 1 ? this : this with
     {
+        Model = Model?.YawSpeed is {} speed ? Model with { YawSpeed = (speed.Min / factor, speed.Max / factor) } : Model,
+        BirthRadii = BirthRadii.Select(k => (k.Time * factor, k.Scale)).ToArray(),
+        BirthHeights = BirthHeights.Select(k => (k.Time * factor, k.Scale)).ToArray(),
+        SequenceWindow = SequenceWindow is {} window ? (window.Start * factor, window.Duration * factor) : null,
         Gravity = Gravity / (factor * factor),
         WorldGravity = WorldGravity / (factor * factor),
         Drag = Drag / factor,
         VelocityStretch = VelocityStretch * factor,
+        RandomWorldAcceleration = RandomWorldAcceleration.Select(d => new Distribution(d.Keys.Select(k => (k.Time, k.Scale / (factor * factor))).ToArray())).ToArray(),
+        RandomAcceleration = RandomAcceleration.Select(d => new Distribution(d.Keys.Select(k => (k.Time, k.Scale / (factor * factor))).ToArray())).ToArray(),
         SpinDegrees = (SpinDegrees.Min / factor, SpinDegrees.Max / factor),
+        BirthSpinFactors = BirthSpinFactors.Select(k => (k.Time * factor, k.Scale)).ToArray(),
+        SpinDistribution = SpinDistribution.Select(k => (k.Time, k.Scale / factor)).ToArray(),
         Spawn = Spawn with
         {
             VelocityMin = Spawn.VelocityMin / factor, VelocityMax = Spawn.VelocityMax / factor,
@@ -200,7 +272,7 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
         string Channel(int i) => AgeCurve(TintKeys.Select(k => (k.Time, k.Tint[i])).ToArray());
         return $$"""
             { _class = "C_OP_SetVec" m_nOutputField = 6 m_bNormalizedOutput = false
-              m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+              m_nSetMethod = "{{(TintRelative ? "PARTICLE_SET_SCALE_INITIAL_VALUE" : "PARTICLE_SET_REPLACE_VALUE")}}"
               m_InputValue = { m_nType = "PVEC_TYPE_FLOAT_COMPONENTS"
                 m_FloatComponentX = {{Channel(0)}}
                 m_FloatComponentY = {{Channel(1)}}
@@ -244,7 +316,7 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
         Spawn.VelocityMax != Vector3.Zero || Spawn.SpeedMin != 0 || Spawn.SpeedMax != 0;
     public bool UsesStationaryTrail => Ray is { NativeTrail: true } && !Moving;
 
-    internal string Fields(string lifetime, string decay)
+    internal string Fields(string lifetime, string decay, string restart, string? parentEvent)
     {
         var inputs = BaseLayer?.Fields(false, AlphaInRgb) ?? $$"""{ m_hTexture = resource:"{{Texture}}" {{(AlphaInRgb ? "m_nTextureChannels = \"SPRITECARD_TEXTURE_CHANNEL_MIX_RGB\"" : "")}} }""";
         if (MultLayer != null) inputs += ",\n                " + MultLayer.Fields(true);
@@ -263,20 +335,77 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
         static int Channel(float v) => (int)MathF.Round(255 * Math.Clamp(v, 0, 1));
 
         // Approximate continuous damping as a fractional loss per 1/30 second.
-        var axisDrag = Streak.Count > 0 && (Drag.X != Drag.Y || Drag.Y != Drag.Z) &&
-            (Drag.X != Drag.Y || Spawn.VelocityMin.Z != 0 || Spawn.VelocityMax.Z != 0 ||
-             Spawn.Geometry == SpawnGeometry.Sphere || Gravity.Z + WorldGravity.Z != 0);
+        var axisDrag = UsesAxisDrag();
         var damping = axisDrag ? 0 : MovementDrag();
         var forces = "";
         var drag = damping > 0 ? FormattableString.Invariant($" m_fDrag = {1 - MathF.Exp(-damping / 30f):R}") : "";
         var movement = $$"""{ _class = "C_OP_BasicMovement" m_Gravity = {{Vector(Gravity + WorldGravity)}}{{drag}} }""";
-        var initializers = Spawn.Initializers(flatRing: NativeRing, local: LocalPlacement);
+        var initializers = Spawn.Initializers(flatRing: NativeRing, local: LocalPlacement, parentEvent: parentEvent);
+        if (BirthHeights.Count > 1)
+        {
+            var height = Curve(BirthHeights, """m_nType = "PF_TYPE_COLLECTION_AGE" """);
+            var offset = $$"""{ m_nType = "PVEC_TYPE_FLOAT_COMPONENTS" m_FloatComponentX = 0 m_FloatComponentY = 0 m_FloatComponentZ = {{height}} }""";
+            initializers += ",\n" + $$"""
+                { _class = "C_INIT_PositionOffset" m_bLocalCoords = false m_bProportional = false
+                  m_OffsetMin = {{offset}} m_OffsetMax = {{offset}} }
+                """;
+        }
+        if (axisDrag)
+        {
+            // Scratch vector 9 belongs to ray/beam endpoints on other paths.
+            var factors = DragFactors.Length == 0 ? "" : $$"""
+                { _class = "C_OP_SetVec" m_nOutputField = 9 m_bNormalizedOutput = false
+                  m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE" m_InputValue = {{Components(DragFactors, 50)}} },
+                """;
+            movement = $$"""
+                { _class = "C_OP_SetVec" m_nOutputField = 9 m_bNormalizedOutput = false
+                  m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+                  m_InputValue = { m_nType = "PVEC_TYPE_PARTICLE_VELOCITY" } },
+                {{factors}}{{movement}}
+                """;
+            forces = $$"""
+                { _class = "C_OP_PerParticleForce" m_nCP = -1 m_flForceScale = 1
+                      m_vForce = { m_nType = "PVEC_TYPE_PARTICLE_VECTOR" m_nVectorAttribute = 9
+                        m_vVectorAttributeScale = {{Vector(-Drag)}} } }
+                """;
+        }
+        void AddForce(Distribution[] values, int seed)
+        {
+            if (values.Length == 0) return;
+            if (forces.Length != 0) forces += ",\n";
+            forces += $$"""
+                { _class = "C_OP_PerParticleForce" m_nCP = -1 m_flForceScale = 1
+                  m_vForce = {{Components(values, seed)}} }
+                """;
+        }
+        AddForce(RandomAcceleration, 60);
+        AddForce(RandomWorldAcceleration, 70);
+        if (forces.Length != 0) forces = "m_ForceGenerators = [\n" + forces + "\n    ]\n    ";
         var operators = movement;
         var renderer = $$"""
             _class = "C_OP_RenderSprites"
                         m_nOrientationType = "{{Orientation}}"
             """;
-        if (AnchoredTrailLimit > 0)
+        if (Ribbon)
+            renderer = """
+                _class = "C_OP_RenderRopes"
+                m_nMinTesselation = 1 m_nMaxTesselation = 4
+                m_bClosedLoop = false
+                """ + (Normal == null ? "" : "\nm_nOrientationType = \"PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL\" m_nVectorFieldForOrientation = 21");
+        else if (Endpoint is int cp)
+        {
+            // The moving particle is one endpoint. The other follows the target
+            // live, without borrowing BasicMovement's previous-position field.
+            initializers += ",\n" + RayGeometry.Trail;
+            operators += ",\n" + $$"""
+                { _class = "C_OP_SetVec" m_nOutputField = 9 m_bNormalizedOutput = false
+                  m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+                  m_InputValue = { m_nType = "PVEC_TYPE_CP_RELATIVE_POSITION" m_nControlPoint = {{cp}}
+                    m_vCPRelativePosition = [ 0, 0, 0 ] } }
+                """;
+            renderer = RayGeometry.TrailRenderer(0, 65536, 9);
+        }
+        else if (AnchoredTrailLimit > 0)
         {
             // The particle is the moving tip. Keep field 2 free for BasicMovement
             // and supply the shared base in field 9, in world coordinates.
@@ -309,24 +438,6 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
         }
         else if (Streak.Count > 0)
         {
-            if (axisDrag)
-            {
-                // Cache velocity in scratch vector 9 before integration. The force
-                // reads it with component-wise scaling, leaving position to Basic Movement.
-                movement = $$"""
-                    { _class = "C_OP_SetVec" m_nOutputField = 9 m_bNormalizedOutput = false
-                      m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
-                      m_InputValue = { m_nType = "PVEC_TYPE_PARTICLE_VELOCITY" } },
-                    {{movement}}
-                    """;
-                forces = $$"""
-                    m_ForceGenerators = [
-                        { _class = "C_OP_PerParticleForce" m_nCP = -1 m_flForceScale = 1
-                          m_vForce = { m_nType = "PVEC_TYPE_PARTICLE_VECTOR" m_nVectorAttribute = 9
-                            m_vVectorAttributeScale = {{Vector(-Drag)}} } }
-                    ]
-                    """ + "\n    ";
-            }
             var randomHeight = HeightRange != (1, 1);
             if (randomHeight)
                 initializers += ",\n" + $$"""
@@ -351,21 +462,35 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
             operators = Ray.Operators(Moving ? movement : null);
             renderer = Ray.Renderer;
         }
-        if (BirthRoll is {} roll)
+        if (RollDistribution.Count > 1)
+            initializers += ",\n" + RandomAngle(4, RollDistribution);
+        else if (BirthRoll is {} roll)
             initializers += ",\n" + FormattableString.Invariant($$"""
                 { _class = "C_INIT_RandomRotation" m_nFieldOutput = 4 m_flDegrees = 0
                   m_flDegreesMin = {{roll.Min:R}} m_flDegreesMax = {{roll.Max:R}} m_bRandomlyFlipDirection = false }
                 """);
         if (SpinDegrees != default)
         {
-            initializers += ",\n" + FormattableString.Invariant($$"""
+            if (SpinDistribution.Count > 1)
+                initializers += ",\n" + RandomAngle(5, SpinDistribution);
+            else initializers += ",\n" + FormattableString.Invariant($$"""
                 { _class = "C_INIT_RandomRotationSpeed" m_nFieldOutput = 5 m_flDegrees = 0
                   m_flDegreesMin = {{SpinDegrees.Min:R}} m_flDegreesMax = {{SpinDegrees.Max:R}} m_bRandomlyFlipDirection = false }
                 """);
+            if (BirthSpinFactors.Count > 1)
+                initializers += ",\n" + $$"""
+                    { _class = "C_INIT_InitFloat" m_nOutputField = 5 m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE"
+                      m_InputValue = {{Curve(BirthSpinFactors, """m_nType = "PF_TYPE_COLLECTION_AGE" """)}} }
+                    """;
             operators += ",\n" + """{ _class = "C_OP_SpinUpdate" }""";
             renderer += "\nm_flRollScale = 1";
         }
-        if ((LocalPlacement || Spawn.WorldAxes) && Normal is {} plane && plane != Vector3.UnitZ &&
+        if (RollKeys.Count > 0)
+            operators += ",\n" + $$"""
+                { _class = "C_OP_SetFloat" m_nOutputField = 4 m_nSetMethod = "PARTICLE_SET_ADD_TO_INITIAL_VALUE"
+                  m_InputValue = {{AgeCurve(RollKeys)}} }
+                """;
+        if ((LocalPlacement || Spawn.WorldAxes || FollowRotation) && Normal is {} plane && plane != Vector3.UnitZ &&
             !ScreenZAligned && Ray == null && Streak.Count == 0 && AnchoredTrailLimit == 0)
         {
             // Explicitly initialize the renderer's normal after box placement.
@@ -383,7 +508,9 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
                     { _class = "C_OP_SetVec" m_nOutputField = 21 m_bNormalizedOutput = true m_InputValue = {{input}} }
                     """;
         }
-        if (GroundHeading && FollowRotation)
+        if (RadialHeading)
+            initializers += ",\n" + """{ _class = "C_INIT_Orient2DRelToCP" m_nCP = 0 m_nFieldOutput = 4 m_flRotOffset = 0 }""";
+        else if (GroundHeading && FollowRotation)
             operators += ",\n" + """{ _class = "C_OP_RemapControlPointOrientationToRotation" m_nCP = 0 m_nFieldOutput = 4 m_nComponent = 1 m_flOffsetRot = 0 }""";
         else if (GroundHeading)
             initializers += ",\n" + """
@@ -398,16 +525,31 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
             operators += ",\n" + $$"""
                 { _class = "C_OP_PositionLock"
                   m_TransformInput = { m_nType = "PT_TYPE_CONTROL_POINT" m_nControlPoint = 0 }
-                  {{release}}
+                  {{release}}{{(BindStrength == 1 ? "" : FormattableString.Invariant($" m_flOpStrength = {BindStrength:R}"))}}
                   m_bLockRot = {{(FollowRotation ? "true" : "false")}} m_flPrevPosScale = 1 }
                 """;
+        var heat = HeatRefraction ? """
+            m_nFogType = "PARTICLE_FOG_DISABLED"
+            m_flFogAmount = 0
+            m_bTintByGlobalLight = false
+            m_bSaturateColorPreAlphaBlend = false
+            m_bCannotBeRefracted = true
+            m_nRefractBlurRadius = 0
+            """ : "";
         var renderFields = Model?.Fields() ?? $$"""
                         {{renderer}}
                         m_nOutputBlendMode = "PARTICLE_OUTPUT_BLEND_MODE_{{(Premultiplied ? "BLEND_ADD" : Additive ? "ADD" : "ALPHA")}}"
                         {{alpha}}
-                        {{(Refraction > 0 ? FormattableString.Invariant($"m_bRefract = true m_flRefractAmount = {Refraction:R}") : "")}}
+                        {{heat}}
+                        {{(Refraction > 0 ? FormattableString.Invariant($"m_bRefract = true m_bRefractSolid = false m_bRefract2Passes = false m_flRefractAmount = {Refraction:R}") : "")}}
                         {{(AnimatedSheet ? "m_nAnimationType = \"ANIMATION_TYPE_FIT_LIFETIME\" m_flAnimationRate = 1 m_bBlendFramesSeq0 = true" : "")}}
                         m_vecTexturesInput = [ {{inputs}} ]
+            """;
+        var renderers = Hidden ? "" : $$"""
+            {
+            {{renderFields}}
+            }
+            {{(OrientToScreenVelocity ? """, { _class = "C_OP_RenderScreenVelocityRotate" m_flForwardDegrees = 0 }""" : "")}}
             """;
         return FormattableString.Invariant($$"""
             m_flConstantRadius = {{Radius:R}}
@@ -415,23 +557,23 @@ public sealed record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Vector4 Co
                 m_flConstantRotation = {{RotationDegrees:R}}
                 m_ConstantColor = [ {{Channel(Color.X)}}, {{Channel(Color.Y)}}, {{Channel(Color.Z)}}, {{Channel(Color.W)}} ]
                 m_Initializers = [
+                    {{Model?.YawInitializer}}
+                    {{BirthInputs()}}
                     {{RadiusInitializer()}}
-                    {{(SequenceCount > 1 ? $"{{ _class = \"C_INIT_RandomSequence\" m_nSequenceMin = 0 m_nSequenceMax = {SequenceCount - 1} }}," : "")}}
+                    {{SequenceInitializer()}}
                     {{(lifetime.Length == 0 ? "" : lifetime + ",")}}
                     {{initializers}}
                 ]
                 m_Operators = [
-                    { _class = "{{decay}}" },
+                    { _class = "{{decay}}" }{{restart}},
                     {{Model?.FrameOperator}}
+                    {{Model?.YawOperators}}
                     {{ScaleOperator(3, RadiusKeys)}}
                     {{ScaleOperator(7, AlphaKeys)}}
                     {{TintOperator()}}{{operators}}
                 ]
                 {{Spawn.PreEmission(UsesStationaryTrail && Ray is { HasSampledAxis: false }, NativeRing)}}{{forces}}m_Renderers = [
-                    {
-            {{renderFields}}
-                    }
-                    {{(OrientToScreenVelocity ? """, { _class = "C_OP_RenderScreenVelocityRotate" m_flForwardDegrees = 0 }""" : "")}}
+                    {{renderers}}
                 ]
             """);
     }

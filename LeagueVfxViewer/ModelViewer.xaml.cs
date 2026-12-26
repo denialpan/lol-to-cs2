@@ -44,6 +44,7 @@ public partial class ModelViewer : UserControl
         _contentService = contentService;
         _previewService = previewService;
         InitializeComponent();
+        Controls.ParticleNameMenu.Attach(ParticleCombo);
         var history = SelectionHistory.Current;
         history.Attach(ChampionCombo, "champions");
         history.Attach(AnimationCombo, "animations", item => ((ViewerAnimationOption)item).Chunk.PathHash.ToString("x16"),

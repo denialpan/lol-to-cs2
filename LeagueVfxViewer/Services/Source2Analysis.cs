@@ -26,13 +26,13 @@ public static class Source2Analysis
             {
                 total++;
                 body.AppendLine().AppendLine($"  {emitter.Name}   ·   {ParticleAudit.SourceType(emitter)}   ·   {emitter.BlendMode}");
-                if (includeChildren)
+                if (includeChildren && !emitter.Disabled)
                 {
                     foreach (var link in emitter.Children)
                     {
                         if (link.System != null) systems.Enqueue(link.System);
                         else missing++;
-                        body.AppendLine($"    On {(emitter.EmitOnDeath ? "death" : "birth")} → {link.System?.Name ?? "unresolved"} (trigger needs mapping)");
+                        body.AppendLine($"    On {(emitter.EmitOnDeath ? "death" : "birth")} → {link.System?.Name ?? "unresolved"} (eligible bursts use events, continuous trails sample the live parent)");
                     }
                 }
                 if (emitter.Disabled)
@@ -84,12 +84,18 @@ public static class Source2Analysis
             emitter.BurstCount == 0 && !emitter.SingleParticle && emitter.ParticleLifetime.Keys.Count == 0;
         if (!periodic && emitter.Loop && (emitter.Period > 0 || emitter.EmitterLifetime > 0))
         {
-            reason = "Repeated emission cycles need custom timing";
-            return null;
+            // Keep continuous emitters alive through the off phase. Discrete
+            // bursts use a restart on their own layer, never on the whole effect.
+            if (!float.IsPositiveInfinity(emitter.StopTime) || !float.IsFinite(emitter.Period) ||
+                emitter.SingleParticle && emitter.ParticleLifetime.Constant == -1)
+            {
+                reason = "Repeated emission cycles need custom timing";
+                return null;
+            }
         }
         var count = (long)emitter.BurstCount + (emitter.SingleParticle ? Math.Max(1, (int)emitter.Rate) : 0);
         var rate = emitter.SingleParticle ? 0 : emitter.Rate;
-        if (emitter.SingleDistortionPulse) (count, rate) = (1, 0);
+        if (emitter.SinglePulse) (count, rate) = (1, 0);
         var phase = new[] { emitter.EmitterLifetime, emitter.ActiveDuration, emitter.Period }
             .Where(t => t > 0).DefaultIfEmpty(1).Min();
         var duration = emitter.EmitterLifetime;
@@ -105,6 +111,9 @@ public static class Source2Analysis
             }
             duration = duration > 0 ? Math.Min(duration, remaining) : remaining;
         }
+        var cycle = emitter.Loop ? (emitter.Period > 0 ? emitter.Period : emitter.EmitterLifetime) : 0;
+        if (!periodic && cycle > 0)
+            duration = duration > 0 ? Math.Min(duration, cycle) : cycle;
         var lifetime = emitter.ParticleLifetime;
         var persistent = emitter.SingleParticle && lifetime.Constant == -1 && lifetime.Keys.Count == 0 &&
             lifetime.Probabilities.Count == 0;
@@ -133,6 +142,7 @@ public static class Source2Analysis
         return new Emission((int)count, rate, emitter.StartDelay, duration, Math.Max(0.016f, minLife))
         {
             Persistent = persistent, Period = periodic ? emitter.Period : 0,
+            Restart = !periodic && cycle > 0 ? cycle : 0,
             MaxLifespan = Math.Max(0.016f, maxLife),
             LifetimeSeconds = varying ? ages.Select(k => (emitter.StartDelay + k.Time * phase,
                 Math.Max(.016f, k.Value * (random ? 1 : probability[0].Value)))).ToArray() : [],

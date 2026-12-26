@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     private string? _champion;
     private ModelViewer? _models;
     private ParticleViewer? _particles;
+    private AudioViewer? _audio;
     private string? _libraryStatus;
 
     private readonly ViewerPreferences _preferences;
@@ -31,7 +32,7 @@ public partial class MainWindow : Window
         _previewService = new AssetPreviewService(_hashResolver);
         InitializeComponent();
         Settings.IsChecked = _preferences.LibraryOpen;
-        Viewers.SelectedIndex = _preferences.ParticleTab ? 1 : 0;
+        Viewers.SelectedIndex = _preferences.AudioTab ? 2 : _preferences.ParticleTab ? 1 : 0;
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -134,7 +135,7 @@ public partial class MainWindow : Window
             LibraryActions.IsEnabled = true;
             ScanButton.IsEnabled = Directory.Exists(InstallPathTextBox.Text);
             Models.IsEnabled = _champion != null;
-            if (_champion == null) Particles.IsSelected = true;
+            if (_champion == null && !Audio.IsSelected) Particles.IsSelected = true;
             else if (Viewers.SelectedIndex < 0) Models.IsSelected = true;
             Viewers.IsEnabled = _archives.Length > 0;
             if (!token.IsCancellationRequested) ShowViewer();
@@ -160,21 +161,34 @@ public partial class MainWindow : Window
             var selected = _archives.FirstOrDefault(a => a.Name.Equals($"{champion}.wad.client", StringComparison.OrdinalIgnoreCase))
                 ?? _archives.FirstOrDefault(a => a.ChampionName == champion);
             _particles = new ParticleViewer(_archives, selected, _hashResolver, _preferences);
-            _particles.ExportBusyChanged += busy =>
-            {
-                LibraryActions.IsEnabled = !busy;
-                Particles.Header = busy ? "_Particles (busy)" : "_Particles";
-                if (busy) _libraryStatus = StatusText.Text;
-                StatusText.Text = busy ? "Source 2 operation in progress. See Particles for details." : _libraryStatus ?? "";
-            };
+            _particles.ExportBusyChanged += busy => SetOperation(Particles, Audio, busy);
             Particles.Content = _particles;
         }
+        if (Audio.IsSelected && _audio == null)
+        {
+            _audio = new AudioViewer(_archives, _particles?.SelectedChampion ?? _models?.SelectedChampion ?? _champion,
+                _hashResolver, _preferences);
+            _audio.BusyChanged += busy => SetOperation(Audio, Particles, busy);
+            Audio.Content = _audio;
+        }
+    }
+
+    private void SetOperation(System.Windows.Controls.TabItem tab, System.Windows.Controls.TabItem other, bool busy)
+    {
+        LibraryActions.IsEnabled = other.IsEnabled = !busy;
+        tab.Header = "_" + tab.Name + (busy ? " (busy)" : "");
+        if (busy) _libraryStatus = StatusText.Text;
+        StatusText.Text = busy ? $"Operation in progress. See {tab.Name} for details." : _libraryStatus ?? "";
     }
 
     private void ReleaseViewers()
     {
         _models?.CapturePreferences(_preferences);
         _particles?.CapturePreferences(_preferences);
+        _audio?.CapturePreferences(_preferences);
+        _audio?.Shutdown();
+        Audio.Content = null;
+        _audio = null;
         _models?.Shutdown();
         _particles?.Shutdown();
         Models.Content = ModelPlaceholder;
@@ -185,11 +199,12 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        if (_particles?.IsExporting == true)
+        if (_particles?.IsExporting == true || _audio?.IsExporting == true)
         {
             e.Cancel = true;
-            Particles.IsSelected = true;
-            StatusText.Text = "Wait for the Source 2 operation to finish before closing.";
+            if (_audio?.IsExporting == true) Audio.IsSelected = true;
+            else Particles.IsSelected = true;
+            StatusText.Text = "Wait for the current operation to finish before closing.";
         }
         base.OnClosing(e);
     }
@@ -198,6 +213,7 @@ public partial class MainWindow : Window
     {
         _preferences.LibraryOpen = Settings.IsChecked == true;
         _preferences.ParticleTab = Particles.IsSelected;
+        _preferences.AudioTab = Audio.IsSelected;
         _preferences.Install = InstallPathTextBox.Text;
         ReleaseViewers();
         _preferences.Save(_preferencesPath);

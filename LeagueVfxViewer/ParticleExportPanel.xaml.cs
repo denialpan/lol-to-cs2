@@ -44,6 +44,7 @@ public partial class ParticleExportPanel : UserControl
         ViewerPreferences? preferences = null)
     {
         InitializeComponent();
+        Controls.ParticleNameMenu.Attach(QueueList);
         _queue = queue;
         _root = root;
         Heading.Text = root?.Name ?? "Select a particle system";

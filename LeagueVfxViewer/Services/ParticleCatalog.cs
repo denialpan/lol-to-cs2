@@ -17,7 +17,7 @@ public sealed partial class AssetPreviewService
         foreach (var e in emitters)
         {
             if (e.MeshPath is not {} path || !path.EndsWith(".scb", StringComparison.OrdinalIgnoreCase) ||
-                e.AtlasColumns != 1 || e.AtlasRows != 1) continue;
+                (e.AtlasColumns != 1 || e.AtlasRows != 1) && e.FrameCount > 1) continue;
             var hash = AssetHash(path);
             if (!wad.Chunks.TryGetValue(hash, out var chunk)) continue;
             if (!cache.TryGetValue(hash, out var mesh))
@@ -37,7 +37,7 @@ public sealed partial class AssetPreviewService
                 cache[hash] = mesh;
             }
             e.Scb = mesh;
-            if (mesh == null || e.DirectionOriented) continue;
+            if (mesh == null || e.DirectionOriented || e.AtlasColumns != 1 || e.AtlasRows != 1) continue;
             if (e.BirthRotation.Constant is not { X: 0, Z: 0 })
             {
                 e.Mesh = ParticleMesh.CameraProjection(mesh, e);

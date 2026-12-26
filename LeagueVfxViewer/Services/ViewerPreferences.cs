@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
 
 namespace LeagueVfxViewer.Services;
@@ -9,6 +9,15 @@ public sealed class ViewerPreferences
     public string? Install { get; set; }
     public bool LibraryOpen { get; set; }
     public bool ParticleTab { get; set; }
+    public bool AudioTab { get; set; }
+    public string? AudioArchive { get; set; }
+    public string? AudioClip { get; set; }
+    public string? AudioSearch { get; set; }
+    public AudioFilter? AudioFilters { get; set; }
+    public string? AudioDestination { get; set; }
+    public bool AudioAutoPlay { get; set; } = true;
+    public bool AudioLoop { get; set; }
+    public int AudioVolume { get; set; } = 100;
     public string? Champion { get; set; }
     public bool WithParticlesOnly { get; set; }
     public int ModelSpeed { get; set; } = 2;
@@ -23,6 +32,9 @@ public sealed class ViewerPreferences
     public bool PlayChildren { get; set; } = true;
     public bool Repeat { get; set; }
     public int ParticleSpeed { get; set; } = 2;
+    public bool PlayParticleSound { get; set; }
+    public int? ParticleVolume { get; set; }
+    public Dictionary<string, ParticleSoundChoice>? ParticleSounds { get; set; }
     public bool ExportOpen { get; set; } = true;
     public bool Approximate { get; set; }
     public bool ExportChildren { get; set; } = true;

@@ -116,11 +116,48 @@ internal static class SpawnConversion
         return (min, max);
     }
 
+    // A quarter turn on both axes puts the long local X edge along
+    // horizontal motion. The emit turn rotates position and velocity together.
+    internal static bool RadialGroundCard(ParticleEmitterDefinition e)
+    {
+        if (e.Primitive != ParticlePrimitive.ArbitraryQuad || !e.DirectionOriented || e.GroundPlane ||
+            e.Shape != ParticleSpawnShape.Point || e.EmitRotations.Length != 1 ||
+            ParticleExport.FixedBirthAngles(e) != new Vector3(90, 90, 0) ||
+            e.BirthRotation.Probabilities.Any(p => p.Keys.Count > 0) ||
+            e.BirthRotationVelocity.Constant != Vector3.Zero || e.Rotation.Constant != Vector3.Zero ||
+            e.Rotation.Keys.Count != 0 || e.Position.Constant != Vector3.Zero || e.Position.Keys.Count != 0 ||
+            e.Velocity.Constant != Vector3.Zero || e.Velocity.Keys.Count != 0) return false;
+        var (axis, angle) = e.EmitRotations[0];
+        var turn = Range(angle.Evaluate(0, float.Lerp), angle.Probabilities, 0);
+        var offset = Components(e.EmitOffset);
+        var velocity = Components(e.BirthVelocity);
+        return Math.Abs(Vector3.Normalize(axis).Y) > .9999f && turn.Max - turn.Min >= 359.99f &&
+            offset.Min == offset.Max && offset.Min is { X: > 0, Y: 0 } &&
+            velocity.Min is { X: > 0, Y: 0, Z: 0 } && velocity.Max is { Y: 0, Z: 0 };
+    }
+
+    // A radial card can carry its sideways displacement in the transparent
+    // margin. This avoids turning a fixed side offset into extra travel.
+    internal static float CardSideOffset(ParticleEmitterDefinition e)
+    {
+        if (!RadialGroundCard(e) || e.Texture == null || e.UniformScale || e.SizeMultiplier != 1 ||
+            e.Scale.Keys.Count != 0 || e.Scale.Constant != Vector3.One || e.BirthScale.Keys.Count != 0) return 0;
+        var side = Components(e.EmitOffset).Min.Z;
+        var size = e.BirthScale.Constant * ParticleSheet.Envelope(e);
+        return Math.Abs(side) + Math.Abs(size.Y) <= Math.Abs(size.X) ? side : 0;
+    }
+
     public static SpawnDistribution Convert(ParticleEmitterDefinition e, float scale)
     {
         Vector3 ZUp(Vector3 v) => new Vector3(v.X, -v.Z, v.Y) * scale;
         var position = Components(e.EmitOffset);
         var velocity = Components(e.BirthVelocity);
+        if (RadialGroundCard(e))
+        {
+            var distance = (CardSideOffset(e) != 0 ? position.Min.X : position.Min.Length()) * scale;
+            return new(SpawnGeometry.Ring, Vector3.Zero, Vector3.Zero, Vector3.Zero, Vector3.Zero,
+                distance, distance, velocity.Min.X * scale, velocity.Max.X * scale);
+        }
         // A vertical offset and launch tilted together, then spun around Y,
         // share one direction. A box would break that correlation.
         if (e.Shape == ParticleSpawnShape.Point && e.EmitRotations.Length == 2 &&

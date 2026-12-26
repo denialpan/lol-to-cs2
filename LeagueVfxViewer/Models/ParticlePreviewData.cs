@@ -160,6 +160,8 @@ public sealed class ParticleEmitterDefinition
     public ParticleCurve<Vector3> EmitOffset { get; init; } = new(Vector3.Zero);
     public (Vector3 Axis, ParticleCurve<float> Angle)[] EmitRotations { get; init; } = [];
     public bool LocalOrientation { get; init; } = true;
+    // Retain the owning system's frame when a layer is isolated or copied into an action.
+    internal Quaternion SystemRotation { get; set; } = Quaternion.Identity;
     public bool FollowOrientation { get; init; }
     public bool GroundPlane { get; init; }
     public bool IsGroundLayer { get; init; }
@@ -177,6 +179,7 @@ public sealed class ParticleEmitterDefinition
     public ParticleCurve<Vector3> BirthScale { get; init; } = new(Vector3.One);
     // Visual adjustments leave the source curve and emitter placement intact.
     internal float SizeMultiplier { get; set; } = 1;
+    internal float ExportSizeMultiplier { get; set; } = 1;
     public ParticleCurve<Vector3> Scale { get; init; } = new(Vector3.One);
     public ParticleCurve<Vector3> BirthRotation { get; init; } = new(Vector3.Zero);
     public ParticleCurve<Vector3> BirthRotationVelocity { get; init; } = new(Vector3.Zero);
@@ -207,6 +210,13 @@ public sealed class ParticleEmitterDefinition
     // A short pulse can finish before one continuous emission interval elapses.
     internal bool SingleDistortionPulse => IsDistortion && !Loop && !SingleParticle && BurstCount == 0 &&
         Rate > 0 && EmitterLifetime > 0 && Rate * EmitterLifetime < 1;
+    // A short travelling ground flash can end before the rate accumulator
+    // reaches one, or land exactly on the cutoff. Fire once at its start.
+    internal bool SingleGroundPulse => !IsDistortion && !Loop && !SingleParticle && BurstCount == 0 &&
+        Primitive == ParticlePrimitive.ArbitraryQuad && LocalOrientation && !DirectionOriented &&
+        BirthRotation.Constant.X == 90 && BirthVelocity.Constant.Z != 0 &&
+        Rate > 0 && EmitterLifetime > 0 && Rate * EmitterLifetime <= 1;
+    internal bool SinglePulse => SingleDistortionPulse || SingleGroundPulse;
     public string DisplayName => IsDistortion ? $"{Name}  |  Distortion{(CanDistort ? "" : " (unavailable)")}" :
         Scb != null ? $"{Name}  |  Mesh (SCB)" : $"{Name}  |  {Primitive}";
     public string Details => $"{Rate:0.##}/s  |  {ParticleLifetime.Constant:0.##}s  |  {BlendMode}  |  " +
@@ -222,6 +232,7 @@ public sealed record ParticleSystemDefinition(
 {
     public string DisplayName => $"{Name}  ({Emitters.Count} emitters)";
     public bool IsAction { get; init; }
+    public string[] SoundEvents { get; init; } = [];
     public IEnumerable<ParticleEmitterDefinition> AllEmitters()
     {
         var seen = new HashSet<ParticleSystemDefinition>(ReferenceEqualityComparer.Instance);

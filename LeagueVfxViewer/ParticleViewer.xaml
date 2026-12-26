@@ -63,7 +63,8 @@
             <Border Grid.Row="1" Background="{StaticResource PreviewBackground}">
                 <rendering:SilkOpenGlViewport x:Name="Viewport"/>
             </Border>
-            <WrapPanel Grid.Row="2" Margin="0,10,0,8">
+            <StackPanel Grid.Row="2">
+            <WrapPanel Margin="0,10,0,8">
                 <Button Content="Restart" Click="Restart"/>
                 <Button x:Name="PauseButton" Content="Pause" Click="Pause"/>
                 <Button Content="Reset view" Click="ResetCamera"/>
@@ -73,6 +74,31 @@
                 <CheckBox x:Name="IncludeChildren" Content="Play children" IsChecked="True" Click="ChildrenChanged" Margin="14,0,0,0"/>
                 <CheckBox x:Name="Loop" Content="Repeat every 5 s" Click="LoopChanged" Margin="14,0,0,0"/>
             </WrapPanel>
+            <DockPanel Margin="0,0,0,6">
+                <CheckBox x:Name="PlaySound" Content="Play associated sound" Click="ToggleSound" Margin="0,0,10,0"/>
+                <TextBlock x:Name="SoundStatus" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            </DockPanel>
+            <StackPanel Visibility="{Binding IsChecked, ElementName=PlaySound, Converter={StaticResource BoolVisibility}}" Margin="0,0,0,6">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="130"/>
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="SoundEvent" DisplayMemberPath="Label" AutomationProperties.Name="Sound event"
+                              ToolTip="{Binding SelectedItem.Name, RelativeSource={RelativeSource Self}}" SelectionChanged="SoundEventChanged"/>
+                    <ComboBox Grid.Column="1" x:Name="Variation" Margin="5,0,0,0" AutomationProperties.Name="Sound variation"
+                              SelectionChanged="VariationChanged" ToolTip="Play one specific clip or pick one at random on each replay."/>
+                </Grid>
+                <DockPanel Margin="0,5,0,0">
+                    <Label Target="{Binding ElementName=SoundVolume}" Content="Volume" Padding="0,0,8,0" VerticalAlignment="Center"/>
+                    <TextBlock DockPanel.Dock="Right" TextAlignment="Right" Width="48" VerticalAlignment="Center"
+                               Text="{Binding ElementName=SoundVolume, Path=Value, StringFormat={}{0:0}%}"/>
+                    <Slider x:Name="SoundVolume" Maximum="100" IsSnapToTickEnabled="True" TickFrequency="1"
+                            IsMoveToPointEnabled="True" AutomationProperties.Name="Particle sound volume in percent" ValueChanged="SoundVolumeChanged"/>
+                </DockPanel>
+            </StackPanel>
+            </StackPanel>
             <Grid Grid.Row="3">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="14"/>

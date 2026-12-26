@@ -32,16 +32,39 @@ internal readonly record struct ModelUvLayout(Vector2 Min, Vector2 Span, Vector2
         Min + Span * Vector2.Clamp((cell - Inset) / (Vector2.One - 2 * Inset), Vector2.Zero, Vector2.One);
 }
 
+internal sealed record BirthAspect(Vector3 Envelope, Vector3[] Sizes, (float Time, float Scale)[] Radii);
+
 // Generate frames on demand so browsing a large effect doesn't allocate every sheet.
-internal sealed class ParticleSheet(ParticleEmitterDefinition source, float lifetime, bool additive, bool animated, bool aspect = false, bool subtract = false, bool bakeRoll = false, bool anchored = false, bool alignForward = false, float uprightSpan = 0)
+internal sealed class ParticleSheet(ParticleEmitterDefinition source, float lifetime, bool additive, bool animated, bool aspect = false, bool subtract = false, bool bakeRoll = false, bool anchored = false, bool alignForward = false, float uprightSpan = 0, BirthAspect? growth = null)
 {
+    // Birth size follows the emitter clock. A particle keeps its birth aspect
+    // while the separate lifetime curve stretches and narrows the card.
+    internal static BirthAspect? BirthGrowth(ParticleEmitterDefinition e, Emission timing)
+    {
+        if (timing.Rate <= 0 || timing.Duration <= 0 || timing.Period > 0 || timing.Restart > 0 ||
+            e.UniformScale || e.RandomStartFrame || e.BirthScale.Keys.Count < 2 ||
+            e.BirthScale.Probabilities.Count != 0 || e.Material.Lookup != null) return null;
+        var times = e.BirthScale.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1)
+            .Append(0f).Append(1f).Distinct().Order().ToArray();
+        var values = times.Select(t => e.BirthScale.Evaluate(t, Vector3.Lerp)).ToArray();
+        var axis = Math.Abs(values[0].X) >= Math.Abs(values[0].Y) ? 0 : 1;
+        var initial = values[0][axis];
+        if (initial == 0 || values.All(v => v == values[0]) ||
+            values.Any(v => v[axis] * initial <= 0 || Math.Abs(v[axis]) < Extent(v))) return null;
+        Vector3 Normalize(Vector3 v) => v / Math.Abs(v[axis]);
+        var envelope = values.Select(v => Vector3.Abs(Normalize(v))).Aggregate(Vector3.Max);
+        var sizes = Enumerable.Range(0, 8).Select(i => Normalize(e.BirthScale.Evaluate(i / 7f, Vector3.Lerp))).ToArray();
+        var radii = times.Select((t, i) => (timing.Delay + t * timing.Duration, values[i][axis] / initial)).ToArray();
+        return new(envelope, sizes, radii);
+    }
     internal static float Extent(Vector3 size, bool rotated = false) =>
         rotated ? new Vector2(size.X, size.Y).Length() : Math.Max(Math.Abs(size.X), Math.Abs(size.Y));
     internal static float FrameExtent(ParticleEmitterDefinition e, Vector3 size, bool rotated)
     {
+        if (rotated && e.UniformScale && ParticleExport.HasGroundSpin(e)) size.Y = size.X;
         if (!ParticleExport.GroundQuad(e)) return Extent(size, rotated);
         if (e.UniformScale) size.Y = size.X;
-        var yaw = e.BirthRotation.Constant.Y * MathF.PI / 180;
+        var yaw = ParticleExport.GroundYaw(e) * MathF.PI / 180;
         var c = Math.Abs(MathF.Cos(yaw));
         var s = Math.Abs(MathF.Sin(yaw));
         return Math.Max(c * Math.Abs(size.X) + s * Math.Abs(size.Y), s * Math.Abs(size.X) + c * Math.Abs(size.Y));
@@ -55,8 +78,52 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
     }
 
     private static int Variants(ParticleEmitterDefinition e, bool aspect, bool bakeRoll) =>
-        bakeRoll ? 8 : aspect && e.BirthScale.Probabilities.Take(2).Any(p => p.Keys.Any(k => k.Value != p.Keys[0].Value)) ? 4 : 1;
+        bakeRoll ? (ParticleExport.HasGroundSpin(e) ? 16 : 8) : aspect && e.BirthScale.Probabilities.Take(2).Any(p => p.Keys.Any(k => k.Value != p.Keys[0].Value)) ? 4 : 1;
     private readonly int _variants = Variants(source, aspect, bakeRoll);
+    // A low, nonzero alpha at the edge of a glow becomes a visible step
+    // when additive RGB meets black padding. Leave hard-edged art alone.
+    private static bool SoftBorder(ParticleTextureData image)
+    {
+        var w = image.Width;
+        var h = image.Height;
+        var pixels = image.RgbaPixels;
+        if (w < 16 || h < 16 || pixels[((h / 2) * w + w / 2) * 4 + 3] < 128) return false;
+        int Alpha(int x, int y) => pixels[(y * w + x) * 4 + 3];
+        var peak = 0;
+        for (int x = 0; x < w; x++)
+            peak = Math.Max(peak, Math.Max(Alpha(x, 0), Alpha(x, h - 1)));
+        for (int y = 0; y < h; y++)
+            peak = Math.Max(peak, Math.Max(Alpha(0, y), Alpha(w - 1, y)));
+        return peak is > 0 and <= 12;
+    }
+    // Weak heat maps can cover a large area with almost neutral normals.
+    // Spread their RG signal across more compression levels and reduce
+    // coverage by the same factor to preserve the weighted displacement.
+    private readonly float _normalGain = NormalGain(source);
+    // A stationary heat normal and a global opacity ramp do not need a
+    // flipbook. Keep the ramp on the particle so it also fades refraction.
+    internal (float Time, float Scale)[] HeatFade()
+    {
+        var m = source.Material;
+        if (_normalGain == 1 || !animated || aspect || source.Mesh != null || source.FrameCount > 1 ||
+            m.Lookup?.Image is not {} ramp || m.LookupX != 1 || m.LookupY != 0 ||
+            m.Mult != null || m.Drive != null || m.AlphaRef != 0 || m.BaseUv.Complex ||
+            m.BaseUv.Scroll.Constant != Vector2.Zero || m.BaseUv.Spin.Constant != 0) return [];
+        return Enumerable.Range(0, AnimationFrames).Select(i =>
+        {
+            var age = i / (AnimationFrames - 1f);
+            return (age, Sample(ramp, m.LookupUv(age, .5f, 0), 2, 0, Vector2.One).W);
+        }).ToArray();
+    }
+    private static float NormalGain(ParticleEmitterDefinition e)
+    {
+        if (!e.CanDistort || e.DistortionMap?.Image is not {} image) return 1;
+        var data = image.RgbaPixels;
+        for (var i = 0; i < data.Length; i += 4)
+            if (data[i+3] > 0 && (Math.Abs(data[i]-127.5f) > 16 || Math.Abs(data[i+1]-127.5f) > 16))
+                return 1;
+        return 4;
+    }
     private readonly int _cells = Math.Max(1, Math.Min(source.FrameCount, source.AtlasColumns * source.AtlasRows));
     internal const int AnimationFrames = 32;
     private readonly int _tracks = LookupTracks(source, animated, aspect, Variants(source, aspect, bakeRoll));
@@ -65,9 +132,12 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
     {
         // Animated quads bake their changing bounds into the texture. A narrow
         // strip can otherwise shrink between pixel centers and vanish early.
-        var minimum = animated && aspect ? 64 : 1;
-        return (Math.Clamp(e.Texture!.Width / e.AtlasColumns, minimum, 256),
-                Math.Clamp(e.Texture.Height / e.AtlasRows, minimum, 256));
+        var minimum = aspect ? 64 : 1;
+        // Distortion UVs sample the whole displacement map, even when the
+        // base is just a tiny solid color or a cell in a flipbook.
+        var normal = e.CanDistort ? e.DistortionMap?.Image : null;
+        return (Math.Clamp(Math.Max(e.Texture!.Width / e.AtlasColumns, normal?.Width ?? 0), minimum, 256),
+                Math.Clamp(Math.Max(e.Texture.Height / e.AtlasRows, normal?.Height ?? 0), minimum, 256));
     }
 
     private static int LookupTracks(ParticleEmitterDefinition e, bool animated, bool aspect, int variants)
@@ -91,7 +161,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         var (width, height) = FrameSize(source, true, true);
         return new(source, lifetime, false, true) { ModelUv = ModelUvLayout.Fit(source.Scb!, width, height) };
     }
-    public int Sequences => (source.RandomStartFrame ? _cells : 1) * _tracks * _variants;
+    public int Sequences => growth?.Sizes.Length ?? (source.RandomStartFrame ? _cells : 1) * _tracks * _variants;
     public int FramesPerSequence => animated ? AnimationFrames : 1;
     public int FrameCount => Sequences * FramesPerSequence;
 
@@ -184,10 +254,10 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
                 Buffer.BlockCopy(frame.RgbaPixels, y * w * 4, pixels,
                     ((i / 8 * h + y) * 8 + i % 8) * w * 4, w * 4);
         });
-        return new(w * 8, h * 4, pixels);
+        return ScbModel.ModelColor(source, new(w * 8, h * 4, pixels));
     }
 
-    public ParticleTextureData Render(int index)
+    public ParticleTextureData Render(int index, bool omitLookup = false)
     {
         var image = source.Texture!;
         var materialOnly = ModelUv.HasValue;
@@ -206,12 +276,19 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         var sequence = index / FramesPerSequence;
         var age = (animated ? (float)(index % FramesPerSequence) / (FramesPerSequence - 1) : 0);
         var projection = materialOnly ? null : source.Mesh?.Projection(age);
-        var frame = (source.StartFrame + sequence / (_tracks * _variants) + (int)(age * lifetime * Math.Max(0, source.FrameRate))) % _cells;
+        var frame = (source.StartFrame + (growth == null ? sequence / (_tracks * _variants) : 0) + (int)(age * lifetime * Math.Max(0, source.FrameRate))) % _cells;
         // Radius follows the larger half-extent. Pad the shorter dimension
         // symmetrically so the texture keeps its center throughout the pulse.
         var size = aspect ? source.BirthScale.Evaluate(0, Vector3.Lerp) * source.Scale.Evaluate(age, Vector3.Lerp) : Vector3.One;
         var extent = aspect ? FrameExtent(source, size * Envelope(source), bakeRoll) : 1;
+        if (growth != null)
+        {
+            var lifeScale = source.Scale.Evaluate(age, Vector3.Lerp);
+            size = growth.Sizes[sequence] * lifeScale;
+            extent = FrameExtent(source, growth.Envelope * lifeScale, false);
+        }
         var ground = aspect && ParticleExport.GroundQuad(source);
+        var sideways = aspect ? SpawnConversion.CardSideOffset(source) : 0;
         // Keep the pointed end on the outward velocity axis. Narrow only the
         // transverse dimension, preserving the source length and growth curve.
         var debris = !materialOnly && ParticleExport.OutwardDebris(source);
@@ -228,13 +305,21 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             if (ground)
             {
                 if (source.UniformScale) size.Y = size.X;
+                if (ParticleExport.ProjectGroundPitch(source))
+                    size.Y *= MathF.Cos(source.BirthRotationVelocity.Constant.X * age * lifetime * MathF.PI / 180);
                 // World-Z sprites use texture up for +X. Turn the sheet only,
                 // keeping the system's already converted positions and motion.
-                var yaw = source.BirthRotation.Constant.Y + (alignForward ? 90 : -90);
+                var yaw = ParticleExport.GroundYaw(source) + (alignForward ? 90 : -90);
                 rotation = Matrix3x2.CreateRotation(yaw * MathF.PI / 180);
             }
-            if (ground || ParticleExport.UprightFan(source)) (size.X, size.Y) = (size.Y, size.X);
-            if (bakeRoll)
+            // BuildPlanarVertices maps local X to texture V and Y to U.
+            if (source.Primitive == ParticlePrimitive.ArbitraryQuad) (size.X, size.Y) = (size.Y, size.X);
+            if (bakeRoll && ParticleExport.HasGroundSpin(source))
+            {
+                if (source.UniformScale) size.X = size.Y;
+                rotation = Matrix3x2.CreateRotation(variant * MathF.Tau / _variants);
+            }
+            else if (bakeRoll)
             {
                 // Spread the long axes over a half turn and alternate the tip
                 // direction. Rotate inverse texture coordinates before scaling.
@@ -246,13 +331,15 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         var grid = new Vector2(source.AtlasColumns, source.AtlasRows);
         var m = source.Material;
         var primary = m.BaseUv.Transform(age, lifetime);
+        var feather = additive && aspect && !animated && !bakeRoll && ground &&
+            grid == Vector2.One && primary.IsIdentity && m.Mult == null && m.AlphaRef == 0 && SoftBorder(image);
         var secondary = m.MultUv.Transform(age, lifetime);
         var drive = m.Drive?.Evaluate(age, float.Lerp) ?? 0;
         var mixer = m.Mixer.Evaluate(age, Vector4.Lerp);
         var lookup = m.LookupUv(age, (sequence % _tracks + .5f) / _tracks, (source.BirthVelocity.Constant + source.Velocity.Evaluate(age, Vector3.Lerp)).Length());
         if (aspect && (size.X == 0 || size.Y == 0)) return new(width, height, bytes);
         // Age and birth-random lookups are constant across a frame.
-        var rampColor = m.Mult?.Image == null && m.Lookup?.Image is {} palette
+        var rampColor = !omitLookup && m.Mult?.Image == null && m.Lookup?.Image is {} palette
             ? Sample(palette, lookup, 2, 0, Vector2.One) : Vector4.One;
         var tint = subtract ? source.BirthColor.Evaluate(0, Vector4.Lerp) * source.Color.Evaluate(age, Vector4.Lerp) : Vector4.One;
         for (int y = 0; y < height; y++)
@@ -262,11 +349,14 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             // rotate together, without resampling or a second sprite roll.
             var pixel = ClockwiseMesh ? (height - 1 - x) * width + y : y * width + x;
             var uv = projection?.Uv[pixel] ?? new Vector2((x+.5f)/width, (y+.5f)/height);
-            if (ModelUv is { } layout) uv = layout.ToSource(uv);
+            // SCB coordinates already address the whole texture. Match the
+            // preview's conversion to cell coordinates before UV transforms.
+            if (ModelUv is { } layout) uv = layout.ToSource(uv) * grid - new Vector2(frame % grid.X, MathF.Floor(frame / grid.X));
             if (!float.IsFinite(uv.X)) continue;
             if (aspect || debris)
             {
                 var local = uv - new Vector2(.5f);
+                if (sideways != 0) local.X -= sideways / (2 * extent);
                 if (anchored)
                 {
                     // The texture fades to transparent before its lower edge.
@@ -313,11 +403,24 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             if (source.IsDistortion && source.DistortionMap?.Image is {} displacement)
             {
                 var normal = Sample(displacement, a, m.BaseUv.Address, 0, Vector2.One, true);
-                bytes[offset] = (byte)MathF.Round(normal.X * 255);
-                bytes[offset+1] = (byte)MathF.Round(normal.Y * 255);
+                // The preview reads the scene unchanged for a flat normal.
+                // In Source 2 the same pixel can still cover the scene. Ignore
+                // compression noise around neutral RG and feather the boundary.
+                var deviation = Math.Max(Math.Abs(normal.X * 255 - 127.5f), Math.Abs(normal.Y * 255 - 127.5f));
+                var mask = Smooth((deviation - 2) / 6);
+                if (mask == 0 || normal.W == 0 || color.W <= 0) continue;
+                bytes[offset] = (byte)Math.Clamp(MathF.Round((normal.X - .5f) * _normalGain * 255 + 127.5f), 0, 255);
+                bytes[offset+1] = (byte)Math.Clamp(MathF.Round((normal.Y - .5f) * _normalGain * 255 + 127.5f), 0, 255);
                 bytes[offset+2] = (byte)MathF.Round(normal.Z * 255);
-                bytes[offset+3] = (byte)MathF.Round(Math.Clamp(color.W * normal.W, 0, 1) * 255);
+                bytes[offset+3] = (byte)MathF.Round(Math.Clamp(color.W * normal.W, 0, 1) * mask * 255 / _normalGain);
                 continue;
+            }
+            if (feather)
+            {
+                // Work in the original quad UVs so both the long edges and
+                // short ends fade before the rotated card is clipped.
+                var edge = Vector2.Min(uv, Vector2.One - uv);
+                color.W *= Smooth((edge.X - .015f) / .10f) * Smooth((edge.Y - .015f) / .10f);
             }
             var coverage = additive ? Math.Clamp(color.W, 0, 1) : 1;
             for (int c = 0; c < 3; c++) bytes[offset+c] = ExportTexture.Encode(color[c] * coverage);

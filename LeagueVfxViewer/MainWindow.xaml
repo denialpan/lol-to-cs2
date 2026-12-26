@@ -29,6 +29,7 @@
             <TabItem x:Name="Particles" Header="_Particles" Padding="18,6">
                 <Border x:Name="ParticlePlaceholder" Background="{StaticResource PreviewBackground}" Margin="8"/>
             </TabItem>
+            <TabItem x:Name="Audio" Header="_Audio" Padding="18,6"/>
         </TabControl>
     </DockPanel>
 </Window>

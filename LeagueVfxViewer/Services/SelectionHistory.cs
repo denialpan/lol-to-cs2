@@ -95,6 +95,8 @@ public sealed class SelectionHistory
                         Foreground = (Brush)box.FindResource("AccentBrush") });
                 var button = new Button { Content = label(item), HorizontalContentAlignment = HorizontalAlignment.Left,
                     Padding = new Thickness(9, 3, 9, 3), BorderThickness = new Thickness(0), Focusable = false };
+                if (item is Models.ParticleSystemDefinition system)
+                    button.ContextMenu = Controls.ParticleNameMenu.Create(system.Name);
                 button.Click += (_, _) =>
                 {
                     box.SelectedItem = item;

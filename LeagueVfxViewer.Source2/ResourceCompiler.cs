@@ -51,7 +51,19 @@ public sealed class ResourceCompiler
         var particles = Path.Combine("particles", "league", effect);
         // A successful parent compile does not guarantee that its referenced files exist.
         var main = Path.Combine(_source, particles, "main.vpcf");
-        var layers = References(main, $"particles/league/{effect}/", "layer_", ".vpcf").Distinct().ToArray();
+        // Event-driven layers are dependencies of their emitter, not main.
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var layers = new List<string>();
+        void Visit(string parent)
+        {
+            foreach (var file in References(parent, $"particles/league/{effect}/", "layer_", ".vpcf"))
+            {
+                if (!visited.Add(file)) continue;
+                Visit(file);
+                layers.Add(file);
+            }
+        }
+        Visit(main);
         var models = layers.SelectMany(layer => References(layer, $"models/league/{effect}/", "scb_", ".vmdl")).Distinct().ToArray();
         var surfaces = models.SelectMany(model => References(model, $"materials/particle/league/{effect}/", "scb_", ".vmat")).Distinct().ToArray();
         foreach (var model in models)
@@ -83,7 +95,7 @@ public sealed class ResourceCompiler
             total += await CompileGroup(materials, surfaces, "model materials", progress);
         if (models.Length > 0)
             total += await CompileGroup(Path.Combine("models", "league", effect), models, "models", progress);
-        total += await CompileGroup(particles, layers, "layers", progress);
+        total += await CompileGroup(particles, layers.ToArray(), "layers", progress);
         return total + await CompileGroup(particles, [main], "parent", progress);
     }
 
@@ -99,7 +111,20 @@ public sealed class ResourceCompiler
         }
     }
 
-    private async Task<int> CompileGroup(string folder, string[] inputs, string label, IProgress<string>? progress)
+    public async Task<string> CompileSoundAsync(string relativePath, IProgress<string>? progress = null)
+    {
+        relativePath = relativePath.Replace('\\', '/');
+        if (!Regex.IsMatch(relativePath, @"\Asounds/league/[a-z0-9_]+/[a-z0-9_]+\.wav\z"))
+            throw new ArgumentException("Invalid sound export path.");
+        var input = Path.Combine(_source, relativePath);
+        if (!File.Exists(input) || new FileInfo(input).Length <= 44)
+            throw new IOException($"Missing or empty WAV input: {input}");
+        await CompileGroup(Path.GetDirectoryName(relativePath)!, [input], "sound", progress, ".vsnd_c");
+        return Path.ChangeExtension(Path.Combine(_output, relativePath), ".vsnd_c");
+    }
+
+    private async Task<int> CompileGroup(string folder, string[] inputs, string label, IProgress<string>? progress,
+        string? outputExtension = null)
     {
         if (inputs.Length == 0) throw new IOException($"Missing {label} in {folder}.");
         progress?.Report($"Compiling {label} ({inputs.Length})…");
@@ -112,7 +137,8 @@ public sealed class ResourceCompiler
         finally { File.Delete(list); }
         foreach (var input in inputs)
         {
-            var output = new FileInfo(Path.Combine(_output, folder, Path.GetFileName(input) + "_c"));
+            var filename = outputExtension == null ? Path.GetFileName(input) + "_c" : Path.ChangeExtension(Path.GetFileName(input), outputExtension);
+            var output = new FileInfo(Path.Combine(_output, folder, filename));
             if (!output.Exists || output.Length == 0 || output.LastWriteTimeUtc < File.GetLastWriteTimeUtc(input))
                 throw new IOException($"Missing or stale compiler output: {output.FullName}");
         }
