@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="LeagueVfxViewer.Source2/LeagueVfxViewer.Source2.csproj" />
+  <Project Path="LeagueVfxViewer/LeagueVfxViewer.csproj" />
+</Solution>
