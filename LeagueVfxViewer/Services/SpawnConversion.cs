@@ -46,9 +46,9 @@ internal static class SpawnConversion
         return (table.Keys.Min(k => k.Value * value), table.Keys.Max(k => k.Value * value));
     }
 
-    private static Bounds Components(ParticleCurve<Vector3> curve)
+    private static Bounds Components(ParticleCurve<Vector3> curve, float age = 0)
     {
-        var v = curve.Evaluate(0, Vector3.Lerp);
+        var v = curve.Evaluate(age, Vector3.Lerp);
         var x = Range(v.X, curve.Probabilities, 0);
         var y = Range(v.Y, curve.Probabilities, 1);
         var z = Range(v.Z, curve.Probabilities, 2);
@@ -140,18 +140,18 @@ internal static class SpawnConversion
     // margin. This avoids turning a fixed side offset into extra travel.
     internal static float CardSideOffset(ParticleEmitterDefinition e)
     {
-        if (!RadialGroundCard(e) || e.Texture == null || e.UniformScale || e.SizeMultiplier != 1 ||
+        if (!RadialGroundCard(e) || e.Texture == null || e.UniformScale ||
             e.Scale.Keys.Count != 0 || e.Scale.Constant != Vector3.One || e.BirthScale.Keys.Count != 0) return 0;
         var side = Components(e.EmitOffset).Min.Z;
         var size = e.BirthScale.Constant * ParticleSheet.Envelope(e);
         return Math.Abs(side) + Math.Abs(size.Y) <= Math.Abs(size.X) ? side : 0;
     }
 
-    public static SpawnDistribution Convert(ParticleEmitterDefinition e, float scale)
+    public static SpawnDistribution Convert(ParticleEmitterDefinition e, float scale, float birthAge = 0)
     {
         Vector3 ZUp(Vector3 v) => new Vector3(v.X, -v.Z, v.Y) * scale;
         var position = Components(e.EmitOffset);
-        var velocity = Components(e.BirthVelocity);
+        var velocity = Components(e.BirthVelocity, birthAge);
         if (RadialGroundCard(e))
         {
             var distance = (CardSideOffset(e) != 0 ? position.Min.X : position.Min.Length()) * scale;

@@ -45,29 +45,19 @@ internal static class VfxBinParser
             }
 
             if (emitters.Count == 0) continue;
+            var name = ReadString(Find(item.Properties, "particleName", "name")) ?? $"VFX 0x{item.PathHash:x8}";
+            var basis = Quaternion.Identity;
             if (Find(item.Properties, "transform") is BinTreeMatrix44 transform &&
                 Matrix4x4.Decompose(transform.Value, out _, out var rotation, out _) &&
                 rotation.LengthSquared() is > 1e-8f and < float.PositiveInfinity)
-            {
-                var basis = Quaternion.Normalize(rotation);
-                foreach (var emitter in emitters) emitter.SystemRotation = basis;
-            }
-            var name = ReadString(Find(item.Properties, "particleName", "name")) ?? $"VFX 0x{item.PathHash:x8}";
-            // These three impact overlays need a smaller footprint in both
-            // renderers. Keep the indicators and the cast's other layers intact.
-            var overlay = name.ToLowerInvariant() switch
-            {
-                "aatrox_base_q_cas1" or "aatrox_base_q_cas2" => "GroundLines",
-                "aatrox_base_q_cas3" => "mesh",
-                _ => null
-            };
-            if (overlay != null)
-                foreach (var emitter in emitters.Where(e => e.Name.Equals(overlay, StringComparison.OrdinalIgnoreCase)))
-                    emitter.SizeMultiplier = .5f;
-            // Keep the adjustment on the emitter for isolated layer exports too.
-            if (name.Equals("Jade_Pantheon_Base_Q_Melee_Strike_Empowered", StringComparison.OrdinalIgnoreCase))
-                foreach (var emitter in emitters.Where(e => e.Name.Equals("Under Glow Light", StringComparison.OrdinalIgnoreCase)))
-                    emitter.ExportSizeMultiplier = .85f;
+                basis = Quaternion.Normalize(rotation);
+
+            // This standalone node has no authored tilt. Turn its +Z axis up
+            // once, before either the simulator or the exporter consumes it.
+            if (name.Equals("Akali_Base_W_Smoke_Ring_Node", StringComparison.OrdinalIgnoreCase) &&
+                Math.Abs(basis.W) > .999999f)
+                basis = Quaternion.CreateFromAxisAngle(Vector3.UnitX, -MathF.PI / 2);
+            foreach (var emitter in emitters) emitter.SystemRotation = basis;
             systems.Add(new ParticleSystemDefinition(name, item.PathHash, emitters)
             {
                 SoundEvents = item.Properties.Values.OfType<BinTreeString>().Select(s => s.Value)

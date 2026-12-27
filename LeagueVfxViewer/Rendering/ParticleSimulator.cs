@@ -70,7 +70,7 @@ public sealed class ParticleSimulator
             foreach (var particle in group)
             {
                 var age = Math.Clamp(particle.Age / particle.Lifetime, 0, 1);
-                var scale = particle.BirthScale * emitter.Scale.Evaluate(age, Vector3.Lerp) * emitter.SizeMultiplier;
+                var scale = particle.BirthScale * emitter.Scale.Evaluate(age, Vector3.Lerp);
                 if (emitter.UniformScale) scale = new Vector3(scale.X);
                 var color = particle.BirthColor * emitter.Color.Evaluate(age, Vector4.Lerp);
                 var angles = (particle.BirthRotation + particle.BirthRotationVelocity * particle.Age +
@@ -246,7 +246,7 @@ public sealed class ParticleSimulator
             foreach (var (axis, angle) in emitter.EmitRotations)
                 if (axis.LengthSquared() > 1e-8f)
                     turn = Quaternion.CreateFromAxisAngle(Vector3.Normalize(axis), SampleFloat(angle) * MathF.PI / 180f) * turn;
-            var launch = emitter.PreviewSpawn?.Invoke(_random, index);
+            var launch = emitter.PreviewTimedSpawn?.Invoke(_random, index, emitterAge) ?? emitter.PreviewSpawn?.Invoke(_random, index);
             var particle = new Particle
             {
                 State = state,

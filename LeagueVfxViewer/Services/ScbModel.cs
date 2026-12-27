@@ -10,7 +10,11 @@ internal static class ScbModel
         e.AtlasColumns != 1 || e.AtlasRows != 1 || NeedsAtlas(e.Material);
 
     internal static bool NeedsAtlas(ParticleMaterial m) =>
-        m.BaseUv.Complex || m.Mult != null || m.Lookup != null || m.AlphaRef > 0 ||
+        // Sprite renderers can apply simple UV transforms directly. The model
+        // material only sees its mesh UVs unless we bake those transforms here.
+        m.BaseUv.Complex || !m.BaseUv.Transform(0, 1).IsIdentity ||
+        m.BaseUv.Scroll.Evaluate(0, Vector2.Lerp) != Vector2.Zero || m.BaseUv.Spin.Evaluate(0, float.Lerp) != 0 ||
+        m.Mult != null || m.Lookup != null || m.AlphaRef > 0 ||
         (m.Drive != null && !(m.Drive.Keys.Count > 0 && m.Drive.Keys.All(k => k.Value == 0) &&
             m.Mixer.Constant == Vector4.UnitW && m.Mixer.Keys.Count == 0 && m.Width >= 1 + m.FeatherOut));
 
@@ -65,6 +69,12 @@ internal static class ScbModel
         return new(image.Width, image.Height, mask);
     }
 
+    internal static bool RandomScale(ParticleEmitterDefinition e) =>
+        e.BirthScale.Keys.Count == 0 && e.BirthScale.Probabilities.Take(e.UniformScale ? 1 : 3)
+            .Any(p => p.Keys.Any(k => k.Value != p.Keys[0].Value)) &&
+        e.BirthScale.Probabilities.Take(e.UniformScale ? 1 : 3)
+            .All(p => p.Keys.Count == 0 ? p.Constant >= 0 : p.Keys.All(k => k.Value >= 0));
+
     internal static ModelRenderer Write(ParticleEmitterDefinition e, Vector3 size, bool forward,
         string id, string folder, Dictionary<string,string> files, Dictionary<string,ParticleTextureData> images,
         bool translucent, ModelUvLayout? layout, float lifetime)
@@ -74,7 +84,7 @@ internal static class ScbModel
         var animated = layout.HasValue;
         if (!animated)
         {
-            var color = ModelColor(e, e.Texture!);
+            var color = ExportTexture.Limit(ModelColor(e, e.Texture!));
             images.Add(id + ".png", color);
             images.Add(id + "_alpha.png", Opacity(color));
         }
@@ -133,11 +143,12 @@ internal static class ScbModel
         // Keep the mesh in local axes for nonuniform scale, then rotate the
         // model in Source's pitch/yaw/roll convention. Fold deterministic yaw
         // into geometry only when horizontal scale is symmetric.
-        var baked = !AnimatedRotation(e) && e.BirthRotation.Probabilities.Count == 0 && e.BirthRotation.Constant is { X: 0, Z: 0 } &&
+        var randomScale = RandomScale(e);
+        var baked = (!randomScale || e.UniformScale) && !AnimatedRotation(e) && e.BirthRotation.Probabilities.Count == 0 && e.BirthRotation.Constant is { X: 0, Z: 0 } &&
             (e.UniformScale || e.Scale.Constant.X == e.Scale.Constant.Z && e.Scale.Keys.All(k => k.Value.X == k.Value.Z));
         var yaw = Matrix4x4.CreateRotationY((baked ? e.BirthRotation.Constant.Y : 0) * MathF.PI / 180);
         float Median(int axis) => e.BirthScale.Probabilities.ElementAtOrDefault(axis)?.Evaluate(.5f, float.Lerp) ?? 1;
-        size *= new Vector3(Median(0), Median(1), Median(2));
+        if (!randomScale) size *= new Vector3(Median(0), Median(1), Median(2));
         // Animated uniform birth size lives on the particle, so the shared
         // model must stay in source units, without a baked median or first key.
         if (e.UniformScale) size = e.BirthScale.Keys.Count > 0 ? Vector3.One : new(size.X);
@@ -169,6 +180,8 @@ internal static class ScbModel
         return new(model + ".vmdl", keys, translucent, animated ? ParticleSheet.AnimationFrames : 0,
             baked ? [] : [Angle(2, -1), Angle(1, 1, forward ? 90 : 0), Angle(0, 1)])
         {
+            ScaleDraws = !randomScale ? [] : (e.UniformScale ? new[] { 0 } : new[] { 0, 2, 1 })
+                .Select(axis => ParticleExport.Samples(e.BirthScale.Probabilities.ElementAtOrDefault(axis), v => v)).ToArray(),
             YawSpeed = randomSpin ? ParticleExport.SpinRange(e.BirthRotationVelocity, 1) : null,
             RotationKeys = !AnimatedRotation(e) ? [] : e.Rotation.Keys.Select(k => k.Time)
                 .Where(t => t > 0 && t < 1).Append(0f).Append(1f).Distinct().Order().Select(t =>

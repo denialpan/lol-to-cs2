@@ -10,7 +10,7 @@ public sealed partial class ParticleExport
         values.Length == 0 ? [] : [signed ? new(values[1].Keys.Select(k => (k.Time, -k.Scale)).ToArray()) : values[1],
             values[0], values[2]];
 
-    private static Distribution Samples(ParticleCurve<float>? table, Func<float, float> convert)
+    internal static Distribution Samples(ParticleCurve<float>? table, Func<float, float> convert)
     {
         var times = (table?.Keys ?? []).Select(k => k.Time).Where(t => t > 0 && t < 1)
             .Append(0f).Append(1f).Distinct().Order();
@@ -61,6 +61,95 @@ public sealed partial class ParticleExport
         SpawnConversion.Convert(child, 1) is { Geometry: SpawnGeometry.Box } spawn &&
         spawn.PositionMin == Vector3.Zero && spawn.PositionMax == Vector3.Zero;
 
+    // Rotation and angular speed are drawn on the emitter clock. The additive
+    // rotation curve is evaluated on each particle's independent lifetime.
+    private static Sprite MapRoll(Sprite sprite, ParticleEmitterDefinition e, Emission timing, int axis)
+    {
+        const float radians = MathF.PI / 180;
+        var start = e.Rotation.Evaluate(0, Vector3.Lerp)[axis];
+        var rotation = e.BirthRotation.Probabilities.ElementAtOrDefault(axis);
+        var speed = e.BirthRotationVelocity.Probabilities.ElementAtOrDefault(axis);
+        var roll = e.BirthRotation.Evaluate(0, Vector3.Lerp)[axis];
+        var spin = e.BirthRotationVelocity.Evaluate(0, Vector3.Lerp)[axis];
+        bool Keyed(ParticleCurve<Vector3> c) => ContinuousBirths(timing) && c.Keys.Count > 1 &&
+            c.Keys.Any(k => k.Value[axis] != c.Keys[0].Value[axis]);
+        (float Time, float Scale)[] Clock(ParticleCurve<Vector3> c) => c.Keys.Select(k => k.Time)
+            .Where(t => t > 0 && t < 1).Append(0f).Append(1f).Distinct().Order()
+            .Select(t => (timing.Delay + BirthPhase(e) * t, c.Evaluate(t, Vector3.Lerp)[axis] * radians)).ToArray();
+        var keyedRoll = Keyed(e.BirthRotation);
+        var keyedSpin = Keyed(e.BirthRotationVelocity);
+        var animated = e.Rotation.Keys.Any(k => k.Value[axis] != start);
+        var integrate = animated && !keyedSpin && sprite.SpinDegrees.Min == sprite.SpinDegrees.Max &&
+            timing.Lifespan == timing.MaxLifespan && timing.LifetimeSeconds.Count == 0;
+        return sprite with
+        {
+            BirthRollKeys = keyedRoll ? Clock(e.BirthRotation) : [],
+            BirthSpinKeys = keyedSpin ? Clock(e.BirthRotationVelocity) : [],
+            BirthAngleOffset = keyedRoll ? start * radians : 0,
+            RollDistribution = keyedRoll ? Samples(rotation, v => v).Keys :
+                rotation != null && (rotation.Keys.Count > 2 || start != 0)
+                    ? Samples(rotation, v => (roll * v + start) * radians).Keys : [],
+            SpinDistribution = keyedSpin ? Samples(speed, v => v).Keys : !integrate && speed is { Keys.Count: > 2 }
+                ? Samples(speed, v => spin * v * radians).Keys : [],
+            RollKeys = animated ? e.Rotation.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1)
+                .Append(0f).Append(1f).Distinct().Order().Select(t => (t,
+                    (e.Rotation.Evaluate(t, Vector3.Lerp)[axis] - start +
+                    (integrate ? sprite.SpinDegrees.Min * t * timing.Lifespan : 0)) * radians)).ToArray() : [],
+            SpinDegrees = integrate ? default : sprite.SpinDegrees
+        };
+    }
+
+    internal static bool VariesOverLife(ParticleCurve<Vector3> c) =>
+        c.Keys.Count > 1 && c.Keys.Any(k => k.Value != c.Keys[0].Value);
+
+    internal static bool MotionCard(ParticleEmitterDefinition e) =>
+        Card(e) && e.Shape == ParticleSpawnShape.Point && e.EmitRotations.Length == 0 &&
+        !e.OutwardDebris && !e.IsDistortion && !e.SingleGroundPulse;
+
+    internal static bool CanMapVelocity(ParticleEmitterDefinition e, Emission? timing) =>
+        MotionCard(e) && VariesOverLife(e.Velocity) && timing != null && timing.Lifespan > 0 &&
+        timing.Lifespan == timing.MaxLifespan && timing.LifetimeSeconds.Count == 0 &&
+        e.DragField == null && e.Drag.Constant == 0 && e.Drag.Keys.Count == 0 &&
+        e.BirthDrag.Constant == Vector3.Zero && e.BirthDrag.Keys.Count == 0;
+
+    private static Sprite MapMotion(Sprite sprite, ParticleEmitterDefinition e, Emission timing, float scale)
+    {
+        if (!MotionCard(e) || sprite.Spawn.Geometry != SpawnGeometry.Box) return sprite;
+        var velocity = CanMapVelocity(e, timing);
+        var local = VariesOverLife(e.Acceleration) && e.Acceleration.Probabilities.Count == 0;
+        var world = VariesOverLife(e.WorldAcceleration) && e.WorldAcceleration.Probabilities.Count == 0;
+        if (!local && !world && !velocity) return sprite;
+        Vector3 Convert(Vector3 v) => new Vector3(v.X, -v.Z, v.Y) * scale;
+        Vector3 Delta(ParticleCurve<Vector3> curve, float t) =>
+            Convert(curve.Evaluate(t, Vector3.Lerp) - curve.Evaluate(0, Vector3.Lerp));
+        // Spawn already includes v(0). A linear velocity segment needs a
+        // constant dv/dt between keys, with a narrow step at each slope change.
+        var knots = e.Velocity.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1)
+            .Append(0f).Append(1f).Distinct().Order().ToArray();
+        var times = new SortedSet<float> { 0, 1 };
+        if (local) times.UnionWith(e.Acceleration.Keys.Select(k => k.Time));
+        if (world) times.UnionWith(e.WorldAcceleration.Keys.Select(k => k.Time));
+        if (velocity)
+            for (int i = 1; i < knots.Length - 1; i++)
+            {
+                times.Add(knots[i]);
+                times.Add(knots[i] - Math.Min(.0001f, (knots[i] - knots[i-1]) * .5f));
+            }
+        var values = times.Where(t => t >= 0 && t <= 1).Select(t =>
+        {
+            var force = local ? Delta(e.Acceleration, t) : Vector3.Zero;
+            if (velocity)
+            {
+                int i = Math.Clamp(Array.FindLastIndex(knots, x => x <= t), 0, knots.Length - 2);
+                var a = knots[i];
+                var b = knots[i+1];
+                force += (Delta(e.Velocity, b) - Delta(e.Velocity, a)) / ((b-a) * timing.Lifespan);
+            }
+            return (t, force, world ? Delta(e.WorldAcceleration, t) : Vector3.Zero);
+        }).ToArray();
+        return sprite with { MotionForces = values };
+    }
+
     private static Sprite Channels(Sprite sprite, ParticleEmitterDefinition e, Emission timing, float scale,
         bool mapRoll, int axis, bool randomTint, bool randomColor)
     {
@@ -88,29 +177,8 @@ public sealed partial class ParticleExport
                     e.Color.Probabilities.ElementAtOrDefault(i), (a,b) => a * b)).ToArray()
             };
         }
-        if (mapRoll)
-        {
-            const float radians = MathF.PI / 180;
-            var start = e.Rotation.Evaluate(0, Vector3.Lerp)[axis];
-            var roll = e.BirthRotation.Evaluate(0, Vector3.Lerp)[axis];
-            var spin = e.BirthRotationVelocity.Evaluate(0, Vector3.Lerp)[axis];
-            var rotation = e.BirthRotation.Probabilities.ElementAtOrDefault(axis);
-            var speed = e.BirthRotationVelocity.Probabilities.ElementAtOrDefault(axis);
-            var animated = e.Rotation.Keys.Any(k => k.Value[axis] != start);
-            var integrate = animated && sprite.SpinDegrees.Min == sprite.SpinDegrees.Max;
-            sprite = sprite with
-            {
-                RollDistribution = rotation != null && (rotation.Keys.Count > 2 || start != 0)
-                    ? Samples(rotation, v => (roll * v + start) * radians).Keys : [],
-                SpinDistribution = !integrate && speed is { Keys.Count: > 2 }
-                    ? Samples(speed, v => spin * v * radians).Keys : [],
-                RollKeys = integrate ? e.Rotation.Keys.Select(k => k.Time).Where(t => t > 0 && t < 1)
-                    .Append(0f).Append(1f).Distinct().Order().Select(t => (t,
-                        (e.Rotation.Evaluate(t, Vector3.Lerp)[axis] - start + sprite.SpinDegrees.Min * t *
-                            (timing.Lifespan + timing.MaxLifespan) * .5f) * radians)).ToArray() : [],
-                SpinDegrees = integrate ? default : sprite.SpinDegrees
-            };
-        }
+        if (mapRoll) sprite = MapRoll(sprite, e, timing, axis);
+        sprite = MapMotion(sprite, e, timing, scale);
         // Ring launches have a calibrated scalar damping/lift solution. Ray and
         // anchored trail paths own scratch vector 9 for their second endpoint.
         if (sprite.NativeRing || sprite.Spawn.Geometry == SpawnGeometry.Ring || sprite.Ray != null ||

@@ -8,7 +8,6 @@ internal readonly record struct MeshCorner(Vector3 Position, Vector2 Uv, Vector4
 
 internal sealed class ParticleMesh
 {
-    public const int Resolution = 256;
     public MeshCorner[] Vertices { get; }
     public float Extent { get; }
     public Vector3 Normal { get; } = Vector3.UnitZ;
@@ -17,8 +16,7 @@ internal sealed class ParticleMesh
     public bool CameraFacing { get; }
     public bool Animated { get; }
     public sealed record Map(Vector2[] Uv, Vector4[]? Tint);
-    private readonly Lazy<Map> _projection;
-    private readonly Func<float, Map> _project;
+    private readonly Func<float, int, Map> _project;
 
     public static MeshCorner[]? Read(Stream input)
     {
@@ -88,8 +86,7 @@ internal sealed class ParticleMesh
         Vertices = vertices;
         Extent = radius;
         CameraFacing = cameraFacing;
-        _project = _ => Project(vertices, v => new Vector2(v.X, cameraFacing ? -v.Y : v.Z) / radius);
-        _projection = new(() => _project(0));
+        _project = (_, n) => Project(vertices, n, v => new Vector2(v.X, cameraFacing ? -v.Y : v.Z) / radius);
     }
 
     private ParticleMesh(MeshCorner[] vertices, ParticleEmitterDefinition e)
@@ -136,19 +133,17 @@ internal sealed class ParticleMesh
         foreach (var vertex in vertices)
             bounds = Vector2.Max(bounds, Vector2.Abs(Plane(World(vertex.Position, size))));
         Extent = Math.Max(bounds.X, bounds.Y);
-        _project = age =>
+        _project = (age, n) =>
         {
             var size = Size(age);
-            return Project(vertices, v => Plane(World(v, size)) / Extent);
+            return Project(vertices, n, v => Plane(World(v, size)) / Extent);
         };
-        _projection = new(() => _project(0));
     }
 
-    public Map Projection(float age) => Animated ? _project(age) : _projection.Value;
+    public Map Projection(float age, int resolution) => _project(age, resolution);
 
-    private static Map Project(MeshCorner[] vertices, Func<Vector3, Vector2> project)
+    private static Map Project(MeshCorner[] vertices, int n, Func<Vector3, Vector2> project)
     {
-        const int n = Resolution;
         var uv = new Vector2[n * n];
         var tint = vertices.Any(v => v.Color != Vector4.One) ? new Vector4[n * n] : null;
         Array.Fill(uv, new Vector2(float.NaN));

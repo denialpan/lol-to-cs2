@@ -1,3 +1,6 @@
+using LeagueVfxViewer.Source2;
+using SixLabors.ImageSharp.PixelFormats;
+using SixLabors.ImageSharp.Processing;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using LeagueVfxViewer.Models;
@@ -6,6 +9,25 @@ namespace LeagueVfxViewer.Services;
 
 internal static class ExportTexture
 {
+    // Limit the selected cell, not the whole input atlas. Keep small sources intact.
+    internal static ParticleTextureData Limit(ParticleTextureData image)
+    {
+        var longest = Math.Max(image.Width, image.Height);
+        if (longest <= Vtex.MaxDimension) return image;
+        int Fit(int n) => Math.Max(1, (int)Math.Round((double)n * Vtex.MaxDimension / longest));
+        var width = Fit(image.Width);
+        var height = Fit(image.Height);
+        using var pixels = SixLabors.ImageSharp.Image.LoadPixelData<Rgba32>(image.RgbaPixels, image.Width, image.Height);
+        pixels.Mutate(context => context.Resize(new ResizeOptions
+        {
+            Size = new(width, height), Mode = ResizeMode.Stretch,
+            Sampler = KnownResamplers.Box, PremultiplyAlpha = false, Compand = true
+        }));
+        var rgba = new byte[width * height * 4];
+        pixels.CopyPixelDataTo(rgba);
+        return new(width, height, rgba);
+    }
+
     // Particle textures are sRGB, including lookup ramps. Opacity and drive
     // masks are data. Convert only color channels, before bilinear filtering.
     private static readonly float[] Linear = Enumerable.Range(0, 256).Select(i =>
@@ -23,8 +45,9 @@ internal static class ExportTexture
     internal static float Decode(byte value) => Linear[value];
     internal static byte Encode(float value) => Srgb[(int)MathF.Round(Math.Clamp(value, 0, 1) * 65535)];
 
-    // Encode opacity in the light contributed by additive sprites. The PNG keeps
-    // its original alpha for inspection. The renderer uses RGB so it is applied once.
+    // Encode opacity in the light contributed by additive sprites. For a
+    // glow stored as white RGB with an alpha mask, make the baked result
+    // opaque so texture compilation cannot fill the dark edges with white.
     private static readonly Lazy<byte[]> Intensity = new(() =>
     {
         var table = new byte[256 * 256];
@@ -36,7 +59,20 @@ internal static class ExportTexture
         return table;
     });
 
-    internal static ParticleTextureData Additive(ParticleTextureData image)
+    internal static bool WhiteMask(ParticleTextureData image)
+    {
+        var pixels = image.RgbaPixels;
+        bool clear = false, bright = false;
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            if (pixels[i+3] <= 4) { clear = true; continue; }
+            if (pixels[i+3] >= 128) bright = true;
+            if (pixels[i] < 245 || pixels[i+1] < 245 || pixels[i+2] < 245) return false;
+        }
+        return clear && bright;
+    }
+
+    internal static ParticleTextureData Additive(ParticleTextureData image, bool opaque)
     {
         var bytes = (byte[])image.RgbaPixels.Clone();
         var table = Intensity.Value;
@@ -44,6 +80,7 @@ internal static class ExportTexture
         {
             var row = bytes[i+3] << 8;
             for (int j = i; j < i+3; j++) bytes[j] = table[row | bytes[j]];
+            if (opaque) bytes[i+3] = 255;
         }
         return new(image.Width, image.Height, bytes);
     }

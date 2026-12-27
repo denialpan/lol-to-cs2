@@ -16,6 +16,7 @@ public sealed partial record Sprite
     public int? Endpoint { get; init; }
     public float BindStrength { get; init; } = 1;
     public bool TintRelative { get; init; }
+    public IReadOnlyList<(float Time, Vector4 Color)> BirthColors { get; init; } = [];
     public Distribution[] BirthTint { get; init; } = [];
     public Distribution[] RandomAcceleration { get; init; } = [];
     public Distribution[] RandomWorldAcceleration { get; init; } = [];
@@ -35,6 +36,24 @@ public sealed partial record Sprite
           m_FloatComponentY = {{values[1].Input(seed+1)}}
           m_FloatComponentZ = {{values[2].Input(seed+2)}} }
         """;
+
+    private string EmitterColorInputs()
+    {
+        if (BirthColors.Count == 0) return "";
+        string Channel(int i) => Curve(BirthColors.Select(k => (k.Time, k.Color[i])).ToArray(),
+            """m_nType = "PF_TYPE_COLLECTION_AGE" """);
+        var rgb = BirthColors.All(k => k.Color.X == 1 && k.Color.Y == 1 && k.Color.Z == 1) ? "" : $$"""
+            { _class = "C_INIT_InitVec" m_nOutputField = 6 m_bNormalizedOutput = false
+              m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE"
+              m_InputValue = { m_nType = "PVEC_TYPE_FLOAT_COMPONENTS"
+                m_FloatComponentX = {{Channel(0)}} m_FloatComponentY = {{Channel(1)}} m_FloatComponentZ = {{Channel(2)}} } },
+            """;
+        if (BirthColors.All(k => k.Color.W == 1)) return rgb;
+        return rgb + $$"""
+            { _class = "C_INIT_InitFloat" m_nOutputField = 7 m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE"
+              m_InputValue = {{Channel(3)}} },
+            """;
+    }
 
     private string BirthInputs()
     {

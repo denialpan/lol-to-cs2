@@ -7,6 +7,18 @@ public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vecto
 {
     public IReadOnlyList<(float Time, Vector3 Degrees)> RotationKeys { get; init; } = [];
     public (float Min, float Max)? YawSpeed { get; init; }
+    public Distribution[] ScaleDraws { get; init; } = [];
+    // Model rendering ignores sprite radius, roll and trail length. Reuse
+    // those scalar attributes for independent, stable XYZ scale draws.
+    private static int ScaleField(int i) => i switch { 0 => 3, 1 => 4, _ => 10 };
+    internal string ScaleInitializers => string.Join("\n", ScaleDraws.Select((draw, i) => $$"""
+        { _class = "C_INIT_InitFloat" m_nOutputField = {{ScaleField(i)}} m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+          m_InputValue = {{draw.Input(80 + i)}} },
+        """));
+    internal string ScaleOperators => string.Join("\n", ScaleDraws.Select((draw, i) => $$"""
+        { _class = "C_OP_SetFloat" m_nOutputField = {{ScaleField(i)}} m_nSetMethod = "PARTICLE_SET_SCALE_INITIAL_VALUE"
+          m_InputValue = {{Sprite.AgeCurve(Keys.Select(k => (k.Time, k.Scale[i])).ToArray())}} },
+        """));
     public bool ScaleFromRadius { get; init; }
     private (float Min, float Max)? BirthYaw => YawSpeed ??
         (RotationKeys.Count == 0 && Rotation.Count == 3 && Rotation[1].Min != Rotation[1].Max ? Rotation[1] : null);
@@ -33,7 +45,9 @@ public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vecto
 
     internal string Fields()
     {
-        string Axis(int axis) => ScaleFromRadius
+        string Axis(int axis) => ScaleDraws.Length > 0
+            ? $$"""{ m_nType = "PF_TYPE_PARTICLE_FLOAT" m_nScalarAttribute = {{ScaleField(ScaleDraws.Length == 1 ? 0 : axis)}} }"""
+            : ScaleFromRadius
             ? """{ m_nType = "PF_TYPE_PARTICLE_FLOAT" m_nScalarAttribute = 3 }"""
             : Sprite.AgeCurve(Keys.Select(k => (k.Time, k.Scale[axis])).ToArray());
         string Angle(int axis)
@@ -82,11 +96,13 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
     public string Texture { get; init; } = "materials/particle/particle_glow_01.vtex";
     public SpriteTexture? BaseLayer { get; init; }
     public SpriteTexture? MultLayer { get; init; }
+    public IReadOnlyList<(float Time, Vector3 Normal)> NormalKeys { get; init; } = [];
+    public bool VelocityNormal { get; init; }
     public bool AnimatedSheet { get; init; }
     public int SequenceCount { get; init; } = 1;
     public (float Start, float Duration)? SequenceWindow { get; init; }
     public IReadOnlyList<(float Time, float Scale)> BirthRadii { get; init; } = [];
-    public IReadOnlyList<(float Time, float Scale)> BirthHeights { get; init; } = [];
+    public IReadOnlyList<(float Time, Vector3 Offset)> BirthOffsets { get; init; } = [];
     public bool DarkeningMask { get; init; }
     public bool Premultiplied { get; init; }
     public (float Start, float End)? ReleaseWindow { get; init; }
@@ -103,6 +119,10 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
     public IReadOnlyList<(float Time, Vector3 Tint)> TintKeys { get; init; } = [];
     public (float Min, float Max) HeightRange { get; init; } = (1, 1);
     public (float Min, float Max) SpinDegrees { get; init; }
+    public IReadOnlyList<(float Time, Vector3 Local, Vector3 World)> MotionForces { get; init; } = [];
+    public IReadOnlyList<(float Time, float Scale)> BirthRollKeys { get; init; } = [];
+    public IReadOnlyList<(float Time, float Scale)> BirthSpinKeys { get; init; } = [];
+    public float BirthAngleOffset { get; init; }
     public IReadOnlyList<(float Time, float Scale)> BirthSpinFactors { get; init; } = [];
     public float AlphaRef { get; init; }
     public bool AgeErosion { get; init; }
@@ -125,6 +145,7 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
     public Vector3 WorldGravity { get; init; }
     public IReadOnlyList<(float Time, Vector3 Size)> Streak { get; init; } = [];
     public string Orientation => AnchoredTrailLimit > 0 ? "Origin-anchored trail" : Streak.Count > 0 ? "Velocity-aligned streak" : Ray != null ? "World-axis trail" :
+        VelocityNormal || NormalKeys.Count != 0 ? "PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL" :
         ScreenZAligned ? "PARTICLE_ORIENTATION_SCREEN_Z_ALIGNED" : Normal switch
     {
         null => "PARTICLE_ORIENTATION_SCREEN_ALIGNED",
@@ -233,8 +254,9 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
     public Sprite Stretch(float factor) => factor == 1 ? this : this with
     {
         Model = Model?.YawSpeed is {} speed ? Model with { YawSpeed = (speed.Min / factor, speed.Max / factor) } : Model,
+        BirthColors = BirthColors.Select(k => (k.Time * factor, k.Color)).ToArray(),
         BirthRadii = BirthRadii.Select(k => (k.Time * factor, k.Scale)).ToArray(),
-        BirthHeights = BirthHeights.Select(k => (k.Time * factor, k.Scale)).ToArray(),
+        BirthOffsets = BirthOffsets.Select(k => (k.Time * factor, k.Offset)).ToArray(),
         SequenceWindow = SequenceWindow is {} window ? (window.Start * factor, window.Duration * factor) : null,
         Gravity = Gravity / (factor * factor),
         WorldGravity = WorldGravity / (factor * factor),
@@ -243,10 +265,15 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
         RandomWorldAcceleration = RandomWorldAcceleration.Select(d => new Distribution(d.Keys.Select(k => (k.Time, k.Scale / (factor * factor))).ToArray())).ToArray(),
         RandomAcceleration = RandomAcceleration.Select(d => new Distribution(d.Keys.Select(k => (k.Time, k.Scale / (factor * factor))).ToArray())).ToArray(),
         SpinDegrees = (SpinDegrees.Min / factor, SpinDegrees.Max / factor),
+        BirthRollKeys = BirthRollKeys.Select(k => (k.Time * factor, k.Scale)).ToArray(),
+        BirthSpinKeys = BirthSpinKeys.Select(k => (k.Time * factor, k.Scale / factor)).ToArray(),
+        MotionForces = MotionForces.Select(k => (k.Time, k.Local / (factor * factor), k.World / (factor * factor))).ToArray(),
         BirthSpinFactors = BirthSpinFactors.Select(k => (k.Time * factor, k.Scale)).ToArray(),
-        SpinDistribution = SpinDistribution.Select(k => (k.Time, k.Scale / factor)).ToArray(),
+        SpinDistribution = BirthSpinKeys.Count > 0 ? SpinDistribution : SpinDistribution.Select(k => (k.Time, k.Scale / factor)).ToArray(),
         Spawn = Spawn with
         {
+            VelocityKeys = Spawn.VelocityKeys.Select(k => new LaunchKey(k.Time * factor, k.Min / factor,
+                k.Max / factor, k.RadialMin / factor, k.RadialMax / factor)).ToArray(),
             VelocityMin = Spawn.VelocityMin / factor, VelocityMax = Spawn.VelocityMax / factor,
             SpeedMin = Spawn.SpeedMin / factor, SpeedMax = Spawn.SpeedMax / factor
         }
@@ -289,13 +316,18 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
             return FormattableString.Invariant($$"""{ m_nType = "PF_TYPE_LITERAL" m_flLiteralValue = {{keys[0].Scale:R}} }""");
         var points = new List<string>();
         var tangents = new List<string>();
+        // KV3 parses integer-looking tokens as integers. A shortest-roundtrip
+        // float such as -530706660 is not that exact integer and fails the cast.
+        static string SlopeText(float slope) => Math.Abs(slope) >= 16777216
+            ? ((double)slope).ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+            : slope.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
         float Slope(int i) => (keys[i+1].Scale - keys[i].Scale) / (keys[i+1].Time - keys[i].Time);
         for (var i = 0; i < keys.Count; i++)
         {
             var (time, scale) = keys[i];
             var incoming = Slope(Math.Max(0, i - 1));
             var outgoing = Slope(Math.Min(i, keys.Count - 2));
-            points.Add(FormattableString.Invariant($"{{ x = {time:R} y = {scale:R} m_flSlopeIncoming = {incoming:R} m_flSlopeOutgoing = {outgoing:R} }}"));
+            points.Add(FormattableString.Invariant($"{{ x = {time:R} y = {scale:R} m_flSlopeIncoming = {SlopeText(incoming)} m_flSlopeOutgoing = {SlopeText(outgoing)} }}"));
             tangents.Add("{ m_nIncomingTangent = \"CURVE_TANGENT_LINEAR\" m_nOutgoingTangent = \"CURVE_TANGENT_LINEAR\" }");
         }
         return FormattableString.Invariant($$"""
@@ -341,12 +373,13 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
         var drag = damping > 0 ? FormattableString.Invariant($" m_fDrag = {1 - MathF.Exp(-damping / 30f):R}") : "";
         var movement = $$"""{ _class = "C_OP_BasicMovement" m_Gravity = {{Vector(Gravity + WorldGravity)}}{{drag}} }""";
         var initializers = Spawn.Initializers(flatRing: NativeRing, local: LocalPlacement, parentEvent: parentEvent);
-        if (BirthHeights.Count > 1)
+        if (BirthOffsets.Count > 1)
         {
-            var height = Curve(BirthHeights, """m_nType = "PF_TYPE_COLLECTION_AGE" """);
-            var offset = $$"""{ m_nType = "PVEC_TYPE_FLOAT_COMPONENTS" m_FloatComponentX = 0 m_FloatComponentY = 0 m_FloatComponentZ = {{height}} }""";
+            string Component(int axis) => BirthOffsets.All(k => k.Offset[axis] == 0) ? "0" :
+                Curve(BirthOffsets.Select(k => (k.Time, k.Offset[axis])).ToArray(), """m_nType = "PF_TYPE_COLLECTION_AGE" """);
+            var offset = $$"""{ m_nType = "PVEC_TYPE_FLOAT_COMPONENTS" m_FloatComponentX = {{Component(0)}} m_FloatComponentY = {{Component(1)}} m_FloatComponentZ = {{Component(2)}} }""";
             initializers += ",\n" + $$"""
-                { _class = "C_INIT_PositionOffset" m_bLocalCoords = false m_bProportional = false
+                { _class = "C_INIT_PositionOffset" m_bLocalCoords = {{(LocalPlacement ? "true" : "false")}} m_bProportional = false
                   m_OffsetMin = {{offset}} m_OffsetMax = {{offset}} }
                 """;
         }
@@ -380,6 +413,16 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
         }
         AddForce(RandomAcceleration, 60);
         AddForce(RandomWorldAcceleration, 70);
+        if (MotionForces.Count > 0)
+        {
+            string Axis(int i) => AgeCurve(MotionForces.Select(k => (k.Time, k.Local[i] + k.World[i])).ToArray());
+            if (forces.Length != 0) forces += ",\n";
+            forces += $$"""
+                { _class = "C_OP_PerParticleForce" m_nCP = -1 m_flForceScale = 1
+                  m_vForce = { m_nType = "PVEC_TYPE_FLOAT_COMPONENTS"
+                    m_FloatComponentX = {{Axis(0)}} m_FloatComponentY = {{Axis(1)}} m_FloatComponentZ = {{Axis(2)}} } }
+                """;
+        }
         if (forces.Length != 0) forces = "m_ForceGenerators = [\n" + forces + "\n    ]\n    ";
         var operators = movement;
         var renderer = $$"""
@@ -450,6 +493,9 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
             {
                 var maxSpeed = Vector3.Max(Vector3.Abs(Spawn.VelocityMin), Vector3.Abs(Spawn.VelocityMax)).Length()
                     + Math.Max(Math.Abs(Spawn.SpeedMin), Math.Abs(Spawn.SpeedMax));
+                foreach (var key in Spawn.VelocityKeys)
+                    maxSpeed = Math.Max(maxSpeed, Vector3.Max(Vector3.Abs(key.Min), Vector3.Abs(key.Max)).Length()
+                        + Math.Max(Math.Abs(key.RadialMin), Math.Abs(key.RadialMax)));
                 maxLength *= Math.Max(1, maxSpeed * VelocityStretch);
             }
             renderer = RayGeometry.TrailRenderer(0, maxLength, 2, false, .5f);
@@ -462,16 +508,36 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
             operators = Ray.Operators(Moving ? movement : null);
             renderer = Ray.Renderer;
         }
-        if (RollDistribution.Count > 1)
+        string BirthAngle(int field, IReadOnlyList<(float Time, float Scale)> keys,
+            IReadOnlyList<(float Time, float Scale)> factors, float offset)
+        {
+            var init = AtBirth(field, keys).TrimEnd(',');
+            if (factors.Any(k => k.Scale != 1))
+                init += ",\n" + $$"""
+                    { _class = "C_INIT_InitFloat" m_nOutputField = {{field}} m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE"
+                      m_InputValue = {{new Distribution(factors).Input(field)}} }
+                    """;
+            if (offset != 0)
+                init += ",\n" + FormattableString.Invariant($$"""
+                    { _class = "C_INIT_InitFloat" m_nOutputField = {{field}} m_nSetMethod = "PARTICLE_SET_ADD_TO_CURRENT_VALUE"
+                      m_InputValue = {{offset:R}} }
+                    """);
+            return init;
+        }
+        if (BirthRollKeys.Count > 0)
+            initializers += ",\n" + BirthAngle(4, BirthRollKeys, RollDistribution, BirthAngleOffset);
+        else if (RollDistribution.Count > 1)
             initializers += ",\n" + RandomAngle(4, RollDistribution);
         else if (BirthRoll is {} roll)
             initializers += ",\n" + FormattableString.Invariant($$"""
                 { _class = "C_INIT_RandomRotation" m_nFieldOutput = 4 m_flDegrees = 0
                   m_flDegreesMin = {{roll.Min:R}} m_flDegreesMax = {{roll.Max:R}} m_bRandomlyFlipDirection = false }
                 """);
-        if (SpinDegrees != default)
+        if (SpinDegrees != default || BirthSpinKeys.Count > 0)
         {
-            if (SpinDistribution.Count > 1)
+            if (BirthSpinKeys.Count > 0)
+                initializers += ",\n" + BirthAngle(5, BirthSpinKeys, SpinDistribution, 0);
+            else if (SpinDistribution.Count > 1)
                 initializers += ",\n" + RandomAngle(5, SpinDistribution);
             else initializers += ",\n" + FormattableString.Invariant($$"""
                 { _class = "C_INIT_RandomRotationSpeed" m_nFieldOutput = 5 m_flDegrees = 0
@@ -482,7 +548,7 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                     { _class = "C_INIT_InitFloat" m_nOutputField = 5 m_nSetMethod = "PARTICLE_SET_SCALE_CURRENT_VALUE"
                       m_InputValue = {{Curve(BirthSpinFactors, """m_nType = "PF_TYPE_COLLECTION_AGE" """)}} }
                     """;
-            operators += ",\n" + """{ _class = "C_OP_SpinUpdate" }""";
+            if (RollKeys.Count == 0) operators += ",\n" + """{ _class = "C_OP_SpinUpdate" }""";
             renderer += "\nm_flRollScale = 1";
         }
         if (RollKeys.Count > 0)
@@ -490,7 +556,28 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                 { _class = "C_OP_SetFloat" m_nOutputField = 4 m_nSetMethod = "PARTICLE_SET_ADD_TO_INITIAL_VALUE"
                   m_InputValue = {{AgeCurve(RollKeys)}} }
                 """;
-        if ((LocalPlacement || Spawn.WorldAxes || FollowRotation) && Normal is {} plane && plane != Vector3.UnitZ &&
+        if (RollKeys.Count > 0 && (SpinDegrees != default || BirthSpinKeys.Count > 0))
+            operators += ",\n" + """
+                { _class = "C_OP_SetFloat" m_nOutputField = 5 m_nSetMethod = "PARTICLE_SET_SCALE_INITIAL_VALUE"
+                  m_InputValue = { m_nType = "PF_TYPE_PARTICLE_AGE" } },
+                { _class = "C_OP_SetFloat" m_nOutputField = 4 m_nSetMethod = "PARTICLE_SET_ADD_TO_CURRENT_VALUE"
+                  m_InputValue = { m_nType = "PF_TYPE_PARTICLE_FLOAT" m_nScalarAttribute = 5 } }
+                """;
+        if (VelocityNormal || NormalKeys.Count != 0)
+        {
+            string Axis(int i) => AgeCurve(NormalKeys.Select(k => (k.Time, k.Normal[i])).ToArray());
+            var input = VelocityNormal ? """{ m_nType = "PVEC_TYPE_PARTICLE_VELOCITY" }""" : $$"""
+                { m_nType = "PVEC_TYPE_FLOAT_COMPONENTS"
+                  m_FloatComponentX = {{Axis(0)}} m_FloatComponentY = {{Axis(1)}} m_FloatComponentZ = {{Axis(2)}} }
+                """;
+            renderer += "\nm_nVectorFieldForOrientation = 21";
+            operators += ",\n" + $$"""
+                { _class = "C_OP_SetVec" m_nOutputField = 21 m_bNormalizedOutput = true
+                  m_nSetMethod = "PARTICLE_SET_REPLACE_VALUE"
+                  m_InputValue = {{input}} }
+                """;
+        }
+        else if ((LocalPlacement || Spawn.WorldAxes || FollowRotation) && Normal is {} plane && plane != Vector3.UnitZ &&
             !ScreenZAligned && Ray == null && Streak.Count == 0 && AnchoredTrailLimit == 0)
         {
             // Explicitly initialize the renderer's normal after box placement.
@@ -558,6 +645,8 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                 m_ConstantColor = [ {{Channel(Color.X)}}, {{Channel(Color.Y)}}, {{Channel(Color.Z)}}, {{Channel(Color.W)}} ]
                 m_Initializers = [
                     {{Model?.YawInitializer}}
+                    {{Model?.ScaleInitializers}}
+                    {{EmitterColorInputs()}}
                     {{BirthInputs()}}
                     {{RadiusInitializer()}}
                     {{SequenceInitializer()}}
@@ -568,6 +657,7 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                     { _class = "{{decay}}" }{{restart}},
                     {{Model?.FrameOperator}}
                     {{Model?.YawOperators}}
+                    {{Model?.ScaleOperators}}
                     {{ScaleOperator(3, RadiusKeys)}}
                     {{ScaleOperator(7, AlphaKeys)}}
                     {{TintOperator()}}{{operators}}

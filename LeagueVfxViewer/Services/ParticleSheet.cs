@@ -61,7 +61,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         rotated ? new Vector2(size.X, size.Y).Length() : Math.Max(Math.Abs(size.X), Math.Abs(size.Y));
     internal static float FrameExtent(ParticleEmitterDefinition e, Vector3 size, bool rotated)
     {
-        if (rotated && e.UniformScale && ParticleExport.HasGroundSpin(e)) size.Y = size.X;
+        if (rotated && e.UniformScale && (ParticleExport.HasGroundSpin(e) || ParticleExport.KeyedGroundRoll(e))) size.Y = size.X;
         if (!ParticleExport.GroundQuad(e)) return Extent(size, rotated);
         if (e.UniformScale) size.Y = size.X;
         var yaw = ParticleExport.GroundYaw(e) * MathF.PI / 180;
@@ -128,7 +128,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
     internal const int AnimationFrames = 32;
     private readonly int _tracks = LookupTracks(source, animated, aspect, Variants(source, aspect, bakeRoll));
 
-    private static (int Width, int Height) FrameSize(ParticleEmitterDefinition e, bool animated, bool aspect)
+    private static (int Width, int Height) FrameSize(ParticleEmitterDefinition e, bool aspect)
     {
         // Animated quads bake their changing bounds into the texture. A narrow
         // strip can otherwise shrink between pixel centers and vanish early.
@@ -136,8 +136,8 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         // Distortion UVs sample the whole displacement map, even when the
         // base is just a tiny solid color or a cell in a flipbook.
         var normal = e.CanDistort ? e.DistortionMap?.Image : null;
-        return (Math.Clamp(Math.Max(e.Texture!.Width / e.AtlasColumns, normal?.Width ?? 0), minimum, 256),
-                Math.Clamp(Math.Max(e.Texture.Height / e.AtlasRows, normal?.Height ?? 0), minimum, 256));
+        return (Math.Clamp(Math.Max(e.Texture!.Width / e.AtlasColumns, normal?.Width ?? 0), minimum, Vtex.MaxDimension),
+                Math.Clamp(Math.Max(e.Texture.Height / e.AtlasRows, normal?.Height ?? 0), minimum, Vtex.MaxDimension));
     }
 
     private static int LookupTracks(ParticleEmitterDefinition e, bool animated, bool aspect, int variants)
@@ -148,20 +148,36 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
 
         // Reduce random lookup variants on large sheets, keeping the full age curve.
         var cells = e.RandomStartFrame ? Math.Max(1, Math.Min(e.FrameCount, e.AtlasColumns * e.AtlasRows)) : 1;
-        var (width, height) = FrameSize(e, animated, aspect);
+        var (width, height) = FrameSize(e, aspect);
         var pixels = (long)width * height * cells * variants;
-        return pixels * 8 * AnimationFrames > 4096L * 4096 ? 4 : 8;
+        return pixels * 8 * AnimationFrames > (long)Vtex.MaxAtlasDimension * Vtex.MaxAtlasDimension ? 4 : 8;
     }
 
+    public bool BirthSweep { get; init; }
+    public int MirrorVariants { get; init; }
+    public int VerticalSign { get; init; }
     public bool ClockwiseMesh { get; init; }
     internal ModelUvLayout? ModelUv { get; private init; }
 
+    // The VMAT samples an 8 by 4 grid. UV inset, rendering and atlas copy
+    // must use exactly the same cell dimensions.
+    private static (int Width, int Height) ModelFrameSize(ParticleEmitterDefinition e)
+    {
+        var (w, h) = FrameSize(e, true);
+        return (Math.Min(w, Vtex.MaxAtlasDimension / 8), Math.Min(h, Vtex.MaxAtlasDimension / 4));
+    }
+
     internal static ParticleSheet ForModel(ParticleEmitterDefinition source, float lifetime)
     {
-        var (width, height) = FrameSize(source, true, true);
+        var (width, height) = ModelFrameSize(source);
         return new(source, lifetime, false, true) { ModelUv = ModelUvLayout.Fit(source.Scb!, width, height) };
     }
-    public int Sequences => growth?.Sizes.Length ?? (source.RandomStartFrame ? _cells : 1) * _tracks * _variants;
+    // Heading, initial atlas cell and colour lookup are all birth draws.
+    // Stratify them together instead of multiplying the sheet by every
+    // combination. Keep the full animation timeline for each heading.
+    private readonly bool _groundVariants = bakeRoll && ParticleExport.HasGroundSpin(source);
+    public int Sequences => BirthSweep ? 16 : MirrorVariants > 0 ? MirrorVariants : growth?.Sizes.Length ?? (_groundVariants ? _variants :
+        (source.RandomStartFrame ? _cells : 1) * _tracks * _variants);
     public int FramesPerSequence => animated ? AnimationFrames : 1;
     public int FrameCount => Sequences * FramesPerSequence;
 
@@ -245,7 +261,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
     // vertex colors and shape, so projecting the mesh here would apply it twice.
     internal ParticleTextureData ModelAtlas()
     {
-        var (w, h) = FrameSize(source, true, true);
+        var (w, h) = ModelFrameSize(source);
         var pixels = new byte[w * h * AnimationFrames * 4];
         Parallel.For(0, AnimationFrames, i =>
         {
@@ -257,13 +273,29 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         return ScbModel.ModelColor(source, new(w * 8, h * 4, pixels));
     }
 
+    private ParticleMesh.Map? _staticProjection;
+
     public ParticleTextureData Render(int index, bool omitLookup = false)
     {
         var image = source.Texture!;
         var materialOnly = ModelUv.HasValue;
-        var (width, height) = FrameSize(source, animated, aspect || materialOnly);
+        var (width, height) = materialOnly ? ModelFrameSize(source) : FrameSize(source, aspect);
+        if (VerticalSign != 0) (width, height) = (Math.Max(128, width), Math.Max(128, height));
+        var projected = !materialOnly && source.Mesh != null;
+        if (projected) width = height = Math.Max(256, Math.Max(width, height));
+        if (!materialOnly && !omitLookup && FrameCount > 1)
+        {
+            // Reserve four pixels per cell for sprite packer gutters. Preserve
+            // narrow strips where possible and keep projected meshes square.
+            while ((Vtex.MaxAtlasDimension / (width + 4)) * (Vtex.MaxAtlasDimension / (height + 4)) < FrameCount &&
+                   (width > 1 || height > 1))
+            {
+                if (width >= height) width = Math.Max(1, width / 2);
+                else height = Math.Max(1, height / 2);
+                if (projected) width = height = Math.Min(width, height);
+            }
+        }
         if (alignForward) (width, height) = (height, width);
-        if (!materialOnly && source.Mesh != null) width = height = ParticleMesh.Resolution;
         var bytes = new byte[width * height * 4];
         // Empty frame borders must stay neutral when the renderer filters
         // normal vectors across the edge of a growing or rotated card.
@@ -275,8 +307,19 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             }
         var sequence = index / FramesPerSequence;
         var age = (animated ? (float)(index % FramesPerSequence) / (FramesPerSequence - 1) : 0);
-        var projection = materialOnly ? null : source.Mesh?.Projection(age);
-        var frame = (source.StartFrame + (growth == null ? sequence / (_tracks * _variants) : 0) + (int)(age * lifetime * Math.Max(0, source.FrameRate))) % _cells;
+        ParticleMesh.Map? projection = null;
+        if (projected)
+        {
+            var mesh = source.Mesh!;
+            if (mesh.Animated || FrameCount == 1 || omitLookup) projection = mesh.Projection(age, width);
+            else projection = LazyInitializer.EnsureInitialized(ref _staticProjection, () => mesh.Projection(0, width));
+        }
+        var cell = _groundVariants ? (source.RandomStartFrame ? (sequence * 7 % _variants) * _cells / _variants : 0)
+            : growth == null ? sequence / (_tracks * _variants) : 0;
+        var mirror = MirrorVariants > 0 &&
+            source.BirthScale.Probabilities[0].Evaluate((sequence + .5f) / MirrorVariants, float.Lerp) < 0;
+        if (MirrorVariants > 0 || BirthSweep) cell = 0;
+        var frame = (source.StartFrame + cell + (int)(age * lifetime * Math.Max(0, source.FrameRate))) % _cells;
         // Radius follows the larger half-extent. Pad the shorter dimension
         // symmetrically so the texture keeps its center throughout the pulse.
         var size = aspect ? source.BirthScale.Evaluate(0, Vector3.Lerp) * source.Scale.Evaluate(age, Vector3.Lerp) : Vector3.One;
@@ -293,11 +336,14 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         // transverse dimension, preserving the source length and growth curve.
         var debris = !materialOnly && ParticleExport.OutwardDebris(source);
         if (debris) size = new(-ParticleEmitterDefinition.DebrisWidth, -1, 1);
+        // Radius follows the longest possible tip at this age. Each sequence
+        // keeps its own birth width and length inside that common envelope.
+        var verticalRadius = VerticalSign == 0 ? 0 : size.Y * Envelope(source).Y + size.Z;
         var rotation = Matrix3x2.Identity;
         if (aspect)
         {
             // Stratify X and Y separately and keep each draw fixed for the sequence.
-            int variant = sequence / _tracks % _variants;
+            int variant = _groundVariants ? sequence : sequence / _tracks % _variants;
             float SampleAxis(int axis, int index) => source.BirthScale.Probabilities.ElementAtOrDefault(axis)?
                 .Evaluate((index + .5f) / _variants, float.Lerp) ?? 1;
             size.X *= SampleAxis(0, variant);
@@ -314,10 +360,21 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             }
             // BuildPlanarVertices maps local X to texture V and Y to U.
             if (source.Primitive == ParticlePrimitive.ArbitraryQuad) (size.X, size.Y) = (size.Y, size.X);
-            if (bakeRoll && ParticleExport.HasGroundSpin(source))
+            if (BirthSweep)
             {
                 if (source.UniformScale) size.X = size.Y;
-                rotation = Matrix3x2.CreateRotation(variant * MathF.Tau / _variants);
+                var angles = source.BirthRotation.Evaluate((float)sequence / (Sequences - 1), Vector3.Lerp);
+                var heading = angles.Y - Math.Sign(angles.X) * angles.Z;
+                rotation = Matrix3x2.CreateRotation(heading * MathF.PI / 180);
+            }
+            else if (_groundVariants)
+            {
+                if (source.UniformScale) size.X = size.Y;
+                // Sample the authored probability curve, including partial arcs.
+                var angles = ParticleExport.FixedBirthAngles(source);
+                var distribution = source.BirthRotation.Probabilities[1];
+                var yaw = angles.Y * distribution.Evaluate((variant + .5f) / _variants, float.Lerp);
+                rotation = Matrix3x2.CreateRotation((yaw - Math.Sign(angles.X) * angles.Z) * MathF.PI / 180);
             }
             else if (bakeRoll)
             {
@@ -348,7 +405,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             // Inverse-map the square projection so UVs and vertex colors
             // rotate together, without resampling or a second sprite roll.
             var pixel = ClockwiseMesh ? (height - 1 - x) * width + y : y * width + x;
-            var uv = projection?.Uv[pixel] ?? new Vector2((x+.5f)/width, (y+.5f)/height);
+            var uv = projection?.Uv[pixel] ?? new Vector2(((mirror ? width - 1 - x : x) + .5f)/width, (y+.5f)/height);
             // SCB coordinates already address the whole texture. Match the
             // preview's conversion to cell coordinates before UV transforms.
             if (ModelUv is { } layout) uv = layout.ToSource(uv) * grid - new Vector2(frame % grid.X, MathF.Floor(frame / grid.X));
@@ -365,8 +422,11 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
                     local.Y = float.Lerp(.06f, .77f, uv.Y) - .5f;
                 }
                 if (bakeRoll || ground) local = Vector2.Transform(local, rotation);
-                uv = uprightSpan > 0
-                    ? new Vector2(.5f + local.X * uprightSpan / size.X, 1 + (uv.Y - 1) * uprightSpan / size.Y)
+                uv = VerticalSign != 0
+                    ? new Vector2(.5f + local.X * 2 * verticalRadius / size.X,
+                        1 + (size.Z + VerticalSign * local.Y * 2 * verticalRadius) / size.Y)
+                    : uprightSpan > 0
+                    ? new Vector2(.5f + local.X * uprightSpan / size.X, 1 + ((uv.Y - 1) * uprightSpan + size.Z) / size.Y)
                     : local * new Vector2(extent / size.X, extent / size.Y) + new Vector2(.5f);
                 if (uv.X < 0 || uv.Y < 0 || uv.X > 1 || uv.Y > 1) continue;
             }

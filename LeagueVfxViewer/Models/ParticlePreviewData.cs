@@ -80,6 +80,7 @@ public sealed class ParticleEmitterDefinition
 {
     public uint? SourcePrimitiveHash { get; init; }
     public uint[] UnreadFields { get; internal set; } = [];
+    internal Func<Random, int, float, (Vector3 Position, Vector3 Velocity)>? PreviewTimedSpawn { get; init; }
     internal Func<Random, int, (Vector3 Position, Vector3 Velocity)>? PreviewSpawn { get; init; }
     public ParticleChild[] Children { get; init; } = [];
     public bool EmitOnDeath { get; init; }
@@ -177,9 +178,6 @@ public sealed class ParticleEmitterDefinition
     public ParticleCurve<float> Drag { get; init; } = new(0);
     public ParticleCurve<Vector3> BirthDrag { get; init; } = new(Vector3.Zero);
     public ParticleCurve<Vector3> BirthScale { get; init; } = new(Vector3.One);
-    // Visual adjustments leave the source curve and emitter placement intact.
-    internal float SizeMultiplier { get; set; } = 1;
-    internal float ExportSizeMultiplier { get; set; } = 1;
     public ParticleCurve<Vector3> Scale { get; init; } = new(Vector3.One);
     public ParticleCurve<Vector3> BirthRotation { get; init; } = new(Vector3.Zero);
     public ParticleCurve<Vector3> BirthRotationVelocity { get; init; } = new(Vector3.Zero);
