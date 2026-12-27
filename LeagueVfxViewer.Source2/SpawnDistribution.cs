@@ -41,7 +41,7 @@ public sealed record SpawnDistribution(SpawnGeometry Geometry, Vector3 PositionM
     internal string VelocityFrame => WorldAxes ? " m_nControlPointNumber = 2" : "";
     // The cone initializer uses transform forward. Place a private point at
     // CP0 and pitch its forward axis from Source +X to +Z.
-    internal string PreEmission(bool stationaryAxis, bool flatRing)
+    internal string PreEmission(bool stationaryAxis, bool flatRing, string extra = "")
     {
         var setup = new List<string>();
         if (Geometry == SpawnGeometry.Cone) setup.Add("""
@@ -57,6 +57,7 @@ public sealed record SpawnDistribution(SpawnGeometry Geometry, Vector3 PositionM
                 { _class = "C_OP_SetControlPointOrientation" m_nCP = 2 m_nHeadLocation = 0
                   m_bUseWorldLocation = true m_vecRotation = [ 0, 0, 0 ] m_bRandomize = false }
                 """);
+        if (extra.Length > 0) setup.Add(extra);
         return setup.Count == 0 ? "" : "m_PreEmissionOperators = [\n" + string.Join(",\n", setup) + "\n    ]\n    ";
     }
 

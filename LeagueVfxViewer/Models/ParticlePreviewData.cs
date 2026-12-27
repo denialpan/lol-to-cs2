@@ -10,6 +10,9 @@ public enum ParticleSpawnShape
     Ring
 }
 
+public enum TrailPath { Stationary, Circle, Square }
+public enum TrailForwardAxis { Auto, Y, Z }
+
 public enum ParticleAttachment
 {
     Caster,
@@ -76,8 +79,31 @@ public sealed record ParticleChild(uint Effect, uint Key, string Name)
     public ParticleSystemDefinition? System { get; set; }
 }
 
+public sealed record TrailSettings(bool Arbitrary, int Smoothing, bool Wake, float Cutoff,
+    int MaxAddedPerFrame, ParticleCurve<Vector3> Tiling)
+{
+    internal bool WorldAligned { get; init; }
+    internal bool? ExportTurnNarrowing { get; init; }
+}
+
+internal enum ProjectileCard { None, SideWave, Strip }
+
 public sealed class ParticleEmitterDefinition
 {
+    internal ProjectileCard PreviewCard { get; init; }
+
+    internal ProjectileCard CardFor(uint systemHash)
+    {
+        if (PreviewCard != ProjectileCard.None) return PreviewCard;
+        if (Primitive != ParticlePrimitive.ArbitraryQuad || !LocalOrientation ||
+            PreviewSpawn != null || PreviewTimedSpawn != null) return ProjectileCard.None;
+        if (DirectionOriented && !FollowOrientation && Name is "Silde_Waves_" or "Silde_Waves_1" &&
+            EmitOffset.Constant.Z < 0) return ProjectileCard.SideWave;
+        // Jade_LeeSin_Base_Q_mis_01 retains its hash in isolated layer previews.
+        return systemHash == 0xD45D8D7A && Name == "Yellow_Trail" && SingleParticle && BindWeight.Constant == 1
+            ? ProjectileCard.Strip : ProjectileCard.None;
+    }
+    public TrailSettings? Trail { get; init; }
     public uint? SourcePrimitiveHash { get; init; }
     public uint[] UnreadFields { get; internal set; } = [];
     internal Func<Random, int, float, (Vector3 Position, Vector3 Velocity)>? PreviewTimedSpawn { get; init; }
@@ -229,6 +255,23 @@ public sealed record ParticleSystemDefinition(
     IReadOnlyList<ParticleEmitterDefinition> Emitters)
 {
     public string DisplayName => $"{Name}  ({Emitters.Count} emitters)";
+    // An isolated ribbon still uses the attachment frame of its owning system.
+    internal TrailForwardAxis? ParentTrailAxis { get; init; }
+    internal TrailForwardAxis InferTrailAxis()
+    {
+        if (ParentTrailAxis is { } axis) return axis;
+        // A rear-mounted mesh already pitched onto Z (e.g. a caster's dash)
+        // should not receive the projectile frame's second quarter turn.
+        foreach (var e in Emitters)
+        {
+            if (e.Disabled || !e.FollowOrientation || e.Scb == null) continue;
+            var offset = e.Position.Constant + e.EmitOffset.Constant;
+            if (offset.Z < -MathF.Abs(offset.Y) &&
+                MathF.Abs(MathF.Sin(e.BirthRotation.Constant.X * MathF.PI / 180)) > .99f)
+                return TrailForwardAxis.Z;
+        }
+        return TrailForwardAxis.Y;
+    }
     public bool IsAction { get; init; }
     public string[] SoundEvents { get; init; } = [];
     public IEnumerable<ParticleEmitterDefinition> AllEmitters()
@@ -262,6 +305,8 @@ public readonly record struct ParticleRenderParticle(
     public float AgeFraction { get; init; }
     public float Lifetime { get; init; }
     public float BirthRandom { get; init; }
+    public Vector2 TrailTiling { get; init; }
+    public float TrailDistance { get; init; }
 }
 
 public sealed record ParticleRenderBatch(

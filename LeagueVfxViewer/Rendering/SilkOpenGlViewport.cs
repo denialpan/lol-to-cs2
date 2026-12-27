@@ -10,7 +10,7 @@ using Silk.NET.OpenGL;
 
 namespace LeagueVfxViewer.Rendering;
 
-public sealed unsafe class SilkOpenGlViewport : HwndHost
+public sealed unsafe partial class SilkOpenGlViewport : HwndHost
 {
     private const int WsChild = 0x40000000;
     private const int WsClipChildren = 0x02000000;
@@ -195,6 +195,13 @@ public sealed unsafe class SilkOpenGlViewport : HwndHost
     }
     public void SetParticlesPaused(bool paused) => _particleSimulator.IsPaused = paused;
     public void SetParticleChildren(bool enabled) => _particleSimulator.PlayChildren = enabled;
+    public void SetTrailMotion(TrailPath path, float degreesPerSecond, TrailForwardAxis axis, float radius = 200)
+    {
+        _particleSimulator.SetTrailRadius(radius);
+        _particleSimulator.ForwardAxis = axis;
+        _particleSimulator.PreviewPath = path;
+        _particleSimulator.TrailDegreesPerSecond = degreesPerSecond;
+    }
     public void SetParticleReplay(float seconds) => _particleSimulator.ReplayInterval = seconds;
     internal event Action ParticleReplayed
     {
@@ -903,7 +910,7 @@ public sealed unsafe class SilkOpenGlViewport : HwndHost
                 ParticlePrimitive.ArbitraryQuad => BuildPlanarVertices(batch),
                 _ => BuildQuadVertices(batch)
             };
-            ApplyMaterial(batch, vertices);
+            if (batch.Emitter.Primitive != ParticlePrimitive.Trail) ApplyMaterial(batch, vertices);
             DrawParticleBatch(mvp, cameraRight, cameraUp, batch.Emitter, vertices);
         }
     }
@@ -976,15 +983,16 @@ public sealed unsafe class SilkOpenGlViewport : HwndHost
         vertices.Add(new SceneLineVertex(position + new Vector3(0, 45, 0), color));
     }
 
-    private static void ApplyMaterial(ParticleRenderBatch batch, ParticleQuadVertex[] vertices)
+    private static void ApplyMaterial(ParticleRenderBatch batch, ParticleQuadVertex[] vertices, bool trailPairs = false)
     {
         var emitter = batch.Emitter;
         var m = emitter.Material;
         var grid = new Vector2(emitter.AtlasColumns, emitter.AtlasRows);
-        int stride = emitter.RenderCorners?.Length ?? 6;
+        int stride = trailPairs ? 2 : emitter.RenderCorners?.Length ?? 6;
         for (int i = 0; i < vertices.Length; i += stride)
         {
-            var p = batch.Particles[i / stride];
+            var index = i / stride;
+            var p = batch.Particles[trailPairs && emitter.Trail?.Smoothing != 2 ? batch.Particles.Count - 1 - index : index];
             var cell = new Vector2(p.Frame % emitter.AtlasColumns, p.Frame / emitter.AtlasColumns);
             var maskCell = new Vector2(p.Frame % m.MultGrid.X, MathF.Floor(p.Frame / m.MultGrid.X) % m.MultGrid.Y);
             var primary = m.BaseUv.Transform(p.AgeFraction, p.Lifetime);
@@ -1097,31 +1105,6 @@ public sealed unsafe class SilkOpenGlViewport : HwndHost
         return result;
     }
 
-    private static ParticleQuadVertex[] BuildTrailVertices(ParticleRenderBatch batch, Vector3 cameraForward)
-    {
-        if (batch.Particles.Count < 2) return BuildQuadVertices(batch);
-        var result = new ParticleQuadVertex[(batch.Particles.Count - 1) * 6];
-        var destination = 0;
-        for (var index = 0; index + 1 < batch.Particles.Count; index++)
-        {
-            var first = batch.Particles[index];
-            var second = batch.Particles[index + 1];
-            var tangent = second.Position - first.Position;
-            if (tangent.LengthSquared() < 0.00001f) continue;
-            var cross = Vector3.Cross(cameraForward, tangent);
-            if (cross.LengthSquared() < 1e-8f) continue;
-            var side = Vector3.Normalize(cross);
-            var firstSide = side * first.Size.X * 0.5f;
-            var secondSide = side * second.Size.X * 0.5f;
-            var t0 = (float)index / (batch.Particles.Count - 1);
-            var t1 = (float)(index + 1) / (batch.Particles.Count - 1);
-            AddWorldQuad(result, ref destination, first.Color,
-                first.Position - firstSide, first.Position + firstSide,
-                second.Position + secondSide, second.Position - secondSide,
-                new Vector2(0, t0), new Vector2(1, t0), new Vector2(1, t1), new Vector2(0, t1));
-        }
-        return destination == result.Length ? result : result[..destination];
-    }
 
     private static ParticleQuadVertex[] BuildPlanarVertices(ParticleRenderBatch batch)
     {

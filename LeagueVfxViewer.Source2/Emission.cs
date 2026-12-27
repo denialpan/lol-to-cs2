@@ -50,6 +50,11 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
 
     public const string Header = "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:vpcf66:version{dd571be4-586e-4f41-8b2d-5bbc969e1c53} -->";
 
+    // Sample a moving attachment at least once per point, with a bounded
+    // simulation cost for very dense ribbons.
+    public static string RibbonStep(float rate) =>
+        FormattableString.Invariant($"\n    m_flMaximumTimeStep = {1f / Math.Clamp(rate, 120f, 240f):R}");
+
     public string ToVpcf(Sprite? sprite = null, int? renderPass = null, bool background = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(Burst);
@@ -86,6 +91,7 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
             m_flInitFromKilledParentParticles = {{Burst}} m_nEventType = "{{ParentEvent}}"
             """;
         var sources = new List<string>();
+        var limit = sprite is { Ribbon: true, RibbonPointLimit: > 0 } ? sprite.RibbonPointLimit : 0;
         var liveTime = Period == 0 && Duration > 0 ? Math.Min(Duration, MaxLifespan) : MaxLifespan;
         var capacity = Math.Clamp((double)Burst * ParentCapacity + Math.Ceiling((double)Rate * liveTime) + 1, 1, 65535);
         if (Burst > 0)
@@ -93,6 +99,7 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
                 {
                     _class = "C_OP_InstantaneousEmitter"
                     m_nParticlesToEmit = {{Burst.ToString(CultureInfo.InvariantCulture)}}
+                    {{(limit > 0 ? $"m_nMaxEmittedPerFrame = {limit}" : "")}}
                     {{parent}}
                     m_flStartTime = {{Number(Delay)}}
                 }
@@ -111,15 +118,17 @@ public sealed record Emission(int Burst, float Rate, float Delay, float Duration
                 {
                     _class = "C_OP_ContinuousEmitter"
                     m_flEmitRate = {{Number(Rate)}}
+                    {{(limit > 0 ? $"m_nLimitPerUpdate = {limit}" : "")}}
                     m_flStartTime = {{Number(Delay)}}
                     m_flEmissionDuration = {{Number(Period > 0 ? 0 : Duration)}}{{gate}}
                 }
                 """);
+        var step = sprite is { Ribbon: true } && Rate > 0 ? RibbonStep(Rate) : "";
         return $$"""
             {{Header}}
             {
                 _class = "CParticleSystemDefinition"
-                m_nBehaviorVersion = 12{{sort}}{{children}}
+                m_nBehaviorVersion = 12{{step}}{{sort}}{{children}}
                 m_nMaxParticles = {{capacity.ToString(CultureInfo.InvariantCulture)}}
                 m_flConstantLifespan = {{(Persistent ? "1000000000" : Number(Lifespan))}}
                 m_Emitters = [

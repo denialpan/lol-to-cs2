@@ -18,7 +18,7 @@ public sealed partial class ParticleExport
     public float DurationScale { get; private init; } = 1;
     private readonly Dictionary<string, ParticleSheet> _sheets;
     private readonly Dictionary<string, ParticleSheet> _modelAtlases;
-    public int SheetCount => _sheets.Count + _modelAtlases.Count;
+    public int SheetCount => _sheets.Keys.Count(id => Files.ContainsKey(id + ".mks")) + _modelAtlases.Count;
     public int TextureCount => Images.Count + _sheets.Count + 2 * _modelAtlases.Count;
     public IEnumerable<string> SheetFrames => _sheets.SelectMany(pair =>
         Enumerable.Range(0, pair.Value.FrameCount).Select(i => $"{pair.Key}_{i:00}.png"))
@@ -88,7 +88,9 @@ public sealed partial class ParticleExport
     }
 
     public static ParticleExport Build(ParticleSystemDefinition root, bool children, float scale, string destination,
-        bool exportTextures = true, float durationScale = 1, bool exportModels = false, bool translucentModels = true)
+        bool exportTextures = true, float durationScale = 1, bool exportModels = false, bool translucentModels = true,
+        TrailPreviewMotion? trailMotion = null, TrailBlendMode trailBlend = TrailBlendMode.Original,
+        TrailOrientation trailOrientation = TrailOrientation.Original, bool narrowTrailTurns = false)
     {
         ValidateOptions(scale, durationScale, destination);
         if (destination.Length > 0) destination = Path.GetFullPath(destination);
@@ -107,6 +109,10 @@ public sealed partial class ParticleExport
         var origins = new Dictionary<ParticleSystemDefinition, float>();
         var fixedAnchors = new Dictionary<string, Vector3>();
         var notes = new StringBuilder();
+        if (trailMotion != null && !(children ? root.AllEmitters() : root.Emitters).Any(e =>
+            !e.Disabled && e.Primitive == ParticlePrimitive.Trail && Source2Analysis.Schedule(e, out _) is {} timing && Ribbon(e, timing)))
+            trailMotion = null;
+        var yForward = trailMotion?.YForward ?? (root.InferTrailAxis() == TrailForwardAxis.Y);
         Vector3 Convert(Vector3 v) => new Vector3(v.X, -v.Z, v.Y) * scale;
         string Texture(ParticleTextureData source, ParticleEmitterDefinition? emitter = null, bool alphaInRgb = false,
             ParticleTextureData? frame = null, bool glow = false)
@@ -203,7 +209,10 @@ public sealed partial class ParticleExport
             var canSampleAspect = planar || aspect && !bakeYaw && KeyedRadius(e, timing) &&
                 !HasBillboardRoll(e) && !HasPlanarRoll(e);
             var growth = canSampleAspect ? ParticleSheet.BirthGrowth(e, timing) : null;
-            var alignForward = (e.LocalOrientation || e.FollowOrientation && e.Scb != null) && HasLocalOffset(system);
+            var projectileCard = e.CardFor(system.PathHash);
+            var movingLocal = projectileCard != ProjectileCard.None ||
+                trailMotion != null && (e.LocalOrientation || e.FollowOrientation);
+            var alignForward = !movingLocal && (e.LocalOrientation || e.FollowOrientation && e.Scb != null) && HasLocalOffset(system);
             var envelope = growth?.Envelope ?? (aspect ? ParticleSheet.Envelope(e) : Vector3.One);
             var billboard = HasBillboardRoll(e);
             var planarRoll = HasPlanarRoll(e);
@@ -408,6 +417,16 @@ public sealed partial class ParticleExport
                     Streak = streak ? keys.Select(k => (k.Time, birthSize * e.Scale.Evaluate(k.Time, Vector3.Lerp))).ToArray() : [],
                     RadiusMultipliers = multipliers, AlphaKeys = alphaKeys };
             sprite = Channels(sprite, e, timing, scale, billboard || planarRoll, rollAxis, relativeTint, randomColor);
+            if (sprite.Ribbon && e.Trail is {} trail)
+            {
+                sprite = sprite with { TrailBlend = trailBlend, NarrowTrailTurns = narrowTrailTurns };
+                if (trailBlend != TrailBlendMode.Original)
+                    notes.AppendLine($"{label} - trail blend: {trailBlend}");
+                notes.AppendLine($"{label} - rope smoothing {trail.Smoothing}, repeat {sprite.RibbonRepeat:R} Source units, point limit {trail.MaxAddedPerFrame} (0 unlimited).");
+                if (trail.Smoothing > 0 && !narrowTrailTurns) notes.AppendLine("Rope tessellation approximates joint smoothing and does not reproduce corner narrowing.");
+                if (trail.Tiling.Keys.Count > 1 || trail.Tiling.Probabilities.Count > 0)
+                    notes.AppendLine("Rope repeat uses the first tiling value for the entire ribbon.");
+            }
             if (groundRoll && ContinuousBirths(timing))
             {
                 // Pitch is fixed at a quarter turn. Yaw and local roll now
@@ -549,13 +568,26 @@ public sealed partial class ParticleExport
                 var ageErosion = m.Drive is { Keys.Count: 2 } drive && m.Erosion == null &&
                     drive.Keys[0] == new ParticleKey<float>(0, 0) && drive.Keys[1] == new ParticleKey<float>(1, 1) &&
                     m.Mixer.Keys.Count == 0 && m.Mixer.Constant == Vector4.UnitW && m.Width >= 1;
+                static bool Scrolls(ParticleUv uv) => uv.Scroll.Constant != Vector2.Zero || uv.Spin.Constant != 0;
+                // Constant erosion keys do not animate the ribbon. A simple longitudinal
+                // scroll can run on the transposed texture without a flipbook per point.
+                var constantMask = sprite.Ribbon && m.Drive is {} maskDrive &&
+                    maskDrive.Keys.All(k => k.Value == maskDrive.Evaluate(0, float.Lerp)) &&
+                    m.Mixer.Keys.All(k => k.Value == m.Mixer.Evaluate(0, Vector4.Lerp));
+                var scrollV = sprite.Ribbon && sprite.RibbonRepeat > 0 && m.Mult == null && !m.BaseUv.Complex &&
+                    m.BaseUv.Scroll.Keys.Count == 0 && m.BaseUv.Scroll.Constant.Y == 0 &&
+                    m.BaseUv.Spin.Constant == 0 && m.BaseUv.Scale.Constant == Vector2.One &&
+                    m.BaseUv.Rotation.Constant == 0 && m.BaseUv.Address == 0
+                        ? m.BaseUv.Scroll.Constant.X * life : 0;
                 var animatedTexture = uprightSpan > 0 || mesh is { Animated: true } || subtract ||
-                    (aspect && (e.Scale.Keys.Count > 1 && !(bakeYaw && e.UniformScale) || m.Drive != null)) || m.Lookup?.Image != null || (m.Drive != null && !ageErosion) ||
+                    sprite.Ribbon && (Scrolls(m.BaseUv) && scrollV == 0 || m.Mult != null && Scrolls(m.MultUv) ||
+                        e.Trail?.Tiling.Constant.Y > 0 && e.Scale.Keys.Count > 1) ||
+                    (aspect && (e.Scale.Keys.Count > 1 && !(bakeYaw && e.UniformScale) || m.Drive != null)) || m.Lookup?.Image != null || (m.Drive != null && !ageErosion && !constantMask) ||
                     m.BaseUv.Complex || (m.Mult?.Image != null && (m.MultUv.Complex || m.MultGrid != Vector2.One)) ||
                     (e.FrameCount > 1 && e.FrameRate > 0);
                 var mirrors = uprightSpan == 0 ? RayMirrorCount(e) : 0;
                 if (mirrors > 0) notes.AppendLine($"{label} - signed ray width, mirrored UV sequences sampled at birth.");
-                var useSheet = mirrors > 0 || aspect || OutwardDebris(e) || mesh != null || e.IsDistortion || animatedTexture || (e.RandomStartFrame && e.FrameCount > 1);
+                var useSheet = sprite.Ribbon || mirrors > 0 || aspect || OutwardDebris(e) || mesh != null || e.IsDistortion || animatedTexture || (e.RandomStartFrame && e.FrameCount > 1);
                 var alphaInRgb = sprite.Additive && e.BlendMode == ParticleBlendMode.AlphaAdd &&
                     (useSheet || (m.AlphaRef == 0 && m.Drive == null && m.Mult?.Image == null));
                 sprite = sprite with { AlphaInRgb = alphaInRgb };
@@ -567,14 +599,32 @@ public sealed partial class ParticleExport
                     {
                         // The forward conversion maps this -X normal to -Y.
                         // Correct the card's in-plane axes without moving its center.
-                        BirthSweep = bakeSweep, MirrorVariants = mirrors, VerticalSign = verticalSign,
+                        BirthSweep = bakeSweep, MirrorVariants = mirrors, VerticalSign = verticalSign, Rope = sprite.Ribbon,
+                        WaveSide = projectileCard == ProjectileCard.SideWave ? Math.Sign(e.BirthVelocity.Constant.X) : 0,
                         ClockwiseMesh = alignForward && mesh is { Oriented: true } &&
                             Vector3.DistanceSquared(mesh.Normal, -Vector3.UnitX) < 1e-10f
                     };
                     if (sheet.ClockwiseMesh)
                         notes.AppendLine($"{label} - XZ mesh projection turned 90 degrees clockwise about its center.");
                     if (e.CanDistort && sprite.AlphaKeys.Count == 0) heatFade = sheet.HeatFade();
-                    if (heatFade.Length > 0)
+                    if (sprite.Ribbon && sheet.FrameCount == 1 && !e.IsDistortion)
+                    {
+                        // Keep lazy frame generation, but bypass the atlas packer and
+                        // its cell borders for a repeating, single-image rope.
+                        id = $"sprite_rope_{layers.Count + 1:000}";
+                        sheets.Add(id, sheet);
+                        files.Add(id + "_00.vtex", Vtex.FromPng($"{textureFolder}/{id}_00.png"));
+                        var path = $"{textureFolder}/{id}_00.vtex";
+                        sprite = sprite with
+                        {
+                            Texture = path,
+                            BaseLayer = new SpriteTexture(path, Vector2.One, new Vector2(0, scrollV),
+                                0, false, scrollV != 0, false, false)
+                        };
+                        image = source;
+                        notes.AppendLine($"{label} - single repeating rope texture with continuous V coordinates.");
+                    }
+                    else if (heatFade.Length > 0)
                     {
                         id = $"heat_normal_{layers.Count + 1:000}";
                         images.Add(id + ".png", sheet.Render(0, omitLookup: true));
@@ -715,6 +765,37 @@ public sealed partial class ParticleExport
                 };
                 notes.AppendLine($"{label} - upright ray with animated width and length anchored at its moving base.");
             }
+            if (movingLocal)
+            {
+                // At Source +X heading the Y-forward preview maps League XYZ to
+                // -Y, +X, +Z. CP0 supplies the instantaneous heading at runtime.
+                // The strip uses -Y behind the head, the waves use -Z. Both
+                // frames are relative to CP0 even without a preview path.
+                var localY = projectileCard == ProjectileCard.Strip ||
+                    projectileCard == ProjectileCard.None && yForward;
+                var basis = localY ? new Quaternion(-.5f, -.5f, -.5f, .5f)
+                    : Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI / 2);
+                output = RotateSystem(output, basis);
+                output = output with
+                {
+                    LocalPlacement = true, FollowRotation = e.FollowOrientation,
+                    Spawn = output.Spawn with { WorldAxes = false },
+                    Model = output.Model is {} attached ? attached with { AlignToHeading = true } : null
+                };
+                if (projectileCard != ProjectileCard.None)
+                {
+                    var strip = projectileCard == ProjectileCard.Strip;
+                    output = output with
+                    {
+                        Normal = Vector3.UnitZ, RotationDegrees = 0, GroundHeading = true, InvertHeadingRoll = true,
+                        FollowRotation = strip, FollowOrigin = strip, ScreenZAligned = false
+                    };
+                    notes.AppendLine(strip
+                        ? $"{label} - strip offset and heading follow CP0 continuously."
+                        : $"{label} - horizontal wave keeps the CP0 heading sampled at birth.");
+                }
+                else notes.AppendLine($"{label} - local {(localY ? "Y" : "Z")} follows the CP0 trail heading.");
+            }
             if (alignForward)
             {
                 output = AlignLocalForward(output, planar || native);
@@ -737,9 +818,9 @@ public sealed partial class ParticleExport
             // precede the reference strip. Preview sprites are still Y-up.
             layers.Add((file, e.RenderPass, stackedGlow, timing.Stretch(durationScale), output, system, e, alignForward,
                 (start, count) => PreviewEmitter(e, timing with { Burst = count }, Shift(sprite, Vector3.UnitY * start + fixedAnchors.GetValueOrDefault(file)), image, angles, birthSize, scale,
-                    liveChildren.GetValueOrDefault(file))));
+                    liveChildren.GetValueOrDefault(file), trailOrientation, projectileCard)));
 
-            notes.AppendLine($"{file}  ←  {label} · {(native ? "3D model" : sprite.Orientation)} · {output.Spawn.Geometry} · velocity {output.Spawn.VelocityMin} to {output.Spawn.VelocityMax} · radial {output.Spawn.SpeedMin} to {output.Spawn.SpeedMax} · drag {output.Drag}");
+            notes.AppendLine($"{file}  ←  {label} · {(native ? "3D model" : output.Orientation)} · {output.Spawn.Geometry} · velocity {output.Spawn.VelocityMin} to {output.Spawn.VelocityMax} · radial {output.Spawn.SpeedMin} to {output.Spawn.SpeedMax} · drag {output.Drag}");
         }, durationScale, exportTextures, exportModels);
         // Keep source indices in filenames. Equal passes use the original order.
         var firstPass = layers.Count == 0 ? 0 : layers.Min(l => l.Pass);
@@ -837,6 +918,7 @@ public sealed partial class ParticleExport
                 notes.AppendLine($"{layer.File} - {eventType} from {source.File} at parent position.");
             }
         }
+        if (!layers.Any(l => l.Sprite.Ribbon)) trailMotion = null;
         foreach (var layer in layers)
         {
             var background = darkBackground && layer.Pass == firstPass;
@@ -872,6 +954,42 @@ public sealed partial class ParticleExport
             // Keep the parent's pass order, but give co-located flashes the same
             // renderer settings as a standalone export. They share one depth.
             var overrideSort = sortByPass && (!layer.StackedGlow || background);
+            if (placed.Ribbon)
+            {
+                // Apply after local heading and system rotations. World Z must
+                // stay fixed even when the parent turns with CP0.
+                if (trailOrientation != TrailOrientation.Original)
+                {
+                    placed = placed with
+                    {
+                        Normal = trailOrientation == TrailOrientation.WorldAligned ? Vector3.UnitZ : null,
+                        VelocityNormal = false, NormalKeys = []
+                    };
+                    notes.AppendLine($"{layer.File} - trail orientation: {trailOrientation}");
+                }
+                if (placed.NarrowTrailTurns)
+                    notes.AppendLine(placed.Spawn.FromLiveParent
+                        ? $"{layer.File} - turn narrowing skipped for particle-driven rope."
+                        : $"{layer.File} - CP0 turn narrowing at birth, up to 35% (internal CP3 and CP6-8).");
+                if (placed.Spawn.FromLiveParent)
+                    notes.AppendLine($"{layer.File} - particle-driven rope uses world-size tiling and lifetime instead of CP0 travel.");
+                else
+                {
+                    if (trailMotion != null && schedule.Rate > 0)
+                        placed = placed with { RibbonTravelSpeed = trailMotion.TravelSpeed(scale, durationScale) };
+                    if (placed.RibbonWake && placed.RibbonRepeat > 0)
+                        notes.AppendLine(placed.RibbonTravelSpeed > 0
+                            ? $"{layer.File} - world-distance tiling with wake scroll based on {placed.RibbonTravelSpeed:G6} Source units/s."
+                            : $"{layer.File} - world-distance tiling. Wake phase may slide with external CP0 movement.");
+                    if (placed.RibbonCutoff > 0 && placed.RibbonSmoothing != 2)
+                        notes.AppendLine($"{layer.File} - tail cutoff approximated by CP0 travel since birth (internal CP3/4).");
+                    if (placed.RibbonCutoff > 0 && placed.RibbonSmoothing == 2)
+                        notes.AppendLine($"{layer.File} - mode 2 head cutoff unavailable. Lifetime limits the rope.");
+                }
+            }
+            if (trailMotion != null && placed.Ribbon && ReferenceEquals(layer.Owner, root) &&
+                schedule is { Rate: > 0, Period: 0, Restart: 0 } && layer.Emitter.ActiveDuration <= 0)
+                schedule = schedule with { Duration = 0 };
             files.Add(layer.File, schedule.ToVpcf(placed, overrideSort ? layer.Pass : null, background));
             if (background) notes.AppendLine($"{layer.File} - background pass {firstPass}, minimum depth sort bias +20.");
         }
@@ -884,23 +1002,28 @@ public sealed partial class ParticleExport
         if (sortByPass)
             notes.AppendLine("Render passes, back to front: " + string.Join(", ", layers.OrderBy(l => l.Pass)
                 .Select(l => $"{l.Pass} ({l.File})")));
+        var motion = trailMotion == null ? "" : trailMotion.Operators(scale, durationScale) + "\n    ";
+        var step = trailMotion == null ? "" : Emission.RibbonStep(layers.Where(l => l.Sprite.Ribbon).Max(l => l.Timing.Rate));
+        if (trailMotion != null)
+            notes.AppendLine($"Trail preview in main.vpcf uses CP5 to move CP0 around the origin. {(trailMotion.Square ? "Square half-width" : "Circle radius")} {trailMotion.Radius * scale:G6} Source units at {trailMotion.DegreesPerSecond / durationScale:G6} degrees/s. Continuous root ribbons remain active.");
         var rootText = $$"""
             {{Emission.Header}}
             {
                 _class = "CParticleSystemDefinition"
-                m_nBehaviorVersion = 12
-                m_Children = [
+                m_nBehaviorVersion = 12{{step}}
+                {{motion}}m_Children = [
             {{string.Join(",\n", links)}}
                 ]
             }
             """;
+        var staticRopes = sheets.Keys.Count(id => !files.ContainsKey(id + ".mks"));
         var package = new Dictionary<string,string>
         {
             ["report.txt"] = $"{root.Name}\n{layers.Count} layers · scale {scale} · duration ×{durationScale} · children {children}\n" +
                 $"Open {particleFolder}/main.vpcf.\n" +
                 (images.Count + sheets.Count + modelAtlases.Count == 0 ? "" : $"Texture sources in {textureFolder}/\n") +
                 (modelAtlases.Count == 0 ? "" : $"{modelAtlases.Count} animated model atlases in {textureFolder}/\n") +
-                $"{images.Count} static textures and {sheets.Count} animated sheets. Stationary rays sample full-sphere and vertical fan directions at birth and approximate animated base offset from the shortest and longest trail lengths. Sprite radius and opacity follow particle age. Velocity streaks animate RGB and height and approximate local X spin as roll. Bound camera sprites follow CP0 and animate RGB. Camera sprites support birth roll and spin. RGB follows normalized particle age. Unsupported orientation axes may be sampled at midlife. " +
+                $"{images.Count + staticRopes} static textures and {sheets.Count - staticRopes} sprite sheets. Stationary rays sample full-sphere and vertical fan directions at birth and approximate animated base offset from the shortest and longest trail lengths. Sprite radius and opacity follow particle age. Velocity streaks animate RGB and height and approximate local X spin as roll. Bound camera sprites follow CP0 and animate RGB. Camera sprites support birth roll and spin. RGB follows normalized particle age. Unsupported orientation axes may be sampled at midlife. " +
                 "Drag is sampled at emitter start. Independent moving axes use per-axis forces where scratch velocity is available. " +
                 "Spawn and velocity ranges are uniform approximations. Quad aspect changes use texture sheets. CP0 supplies binding and CP1 supplies beam targets. Bone attachment is omitted. " +
                 "Supported child bursts use parent events. Continuous trails sample a live parent. See layer notes for timing fallbacks.\n\n" +
@@ -1409,7 +1532,8 @@ public sealed partial class ParticleExport
 
     private static ParticleEmitterDefinition PreviewEmitter(ParticleEmitterDefinition source, Emission timing, Sprite sprite,
         ParticleTextureData? image, Vector3 angles, Vector3 birthSize, float scale,
-        Dictionary<ParticleSystemDefinition, List<ParticleEmitterDefinition>>? nested)
+        Dictionary<ParticleSystemDefinition, List<ParticleEmitterDefinition>>? nested, TrailOrientation trailOrientation,
+        ProjectileCard projectileCard)
     {
         static Vector3 YUp(Vector3 v) => new(v.X, v.Z, -v.Y);
         var mesh = image != null ? source.Mesh : null;
@@ -1417,7 +1541,17 @@ public sealed partial class ParticleExport
         var sideways = sprite.RadialHeading && sprite.AspectSheet ? SpawnConversion.CardSideOffset(source) * scale : 0;
         return new ParticleEmitterDefinition
         {
+            PreviewCard = projectileCard,
             SystemRotation = source.SystemRotation, Name = source.Name, Rate = timing.Persistent ? timing.Burst : timing.Rate, BurstCount = timing.Persistent ? 0 : timing.Burst,
+            Trail = sprite.Ribbon && source.Trail is {} trail ? trail with
+            {
+                Arbitrary = trailOrientation == TrailOrientation.Original && trail.Arbitrary,
+                WorldAligned = trailOrientation == TrailOrientation.WorldAligned,
+                ExportTurnNarrowing = sprite.NarrowTrailTurns && !sprite.Spawn.FromLiveParent,
+                Cutoff = sprite.RibbonSmoothing == 2 ? 0 : sprite.RibbonCutoff,
+                Tiling = new(new Vector3(sprite.RibbonRepeat, trail.Tiling.Constant.Y > 0
+                    ? trail.Tiling.Constant.Y * scale : trail.Tiling.Constant.Y, 0))
+            } : null,
             Children = nested?.Select(pair => new ParticleChild(pair.Key.PathHash, 0, pair.Key.Name)
                 { System = pair.Key with { Emitters = pair.Value } }).ToArray() ?? [],
             Primitive = sprite.VelocityNormal ? ParticlePrimitive.ArbitraryQuad : sprite.Ribbon ? ParticlePrimitive.Trail : sprite.Ray != null || sprite.AnchoredTrailLimit > 0 ? ParticlePrimitive.Ray : sprite.Normal == null ? ParticlePrimitive.CameraQuad : ParticlePrimitive.ArbitraryQuad,
@@ -1433,7 +1567,7 @@ public sealed partial class ParticleExport
             Rotation = sprite.RollKeys.Count > 0 || sprite.Model != null ? source.Rotation : new(Vector3.Zero),
             BirthRotationVelocity = sprite.Model != null || sprite.BirthSpinKeys.Count > 0 || sprite.RollKeys.Count > 0 || sprite.Streak.Count > 0 || sprite.SpinDegrees != default ||
                 sprite.AspectSheet && GroundQuad(source) ? source.BirthRotationVelocity : new(Vector3.Zero),
-            BirthRotation = sprite.Model != null || sprite.BirthRollKeys.Count > 0 || sprite.RollKeys.Count > 0 || mesh != null || sprite.BirthRoll != null || sprite.UsesStationaryTrail && sprite.Ray is { RandomDirection: true }
+            BirthRotation = projectileCard != ProjectileCard.None || sprite.Ribbon || sprite.Model != null || sprite.BirthRollKeys.Count > 0 || sprite.RollKeys.Count > 0 || mesh != null || sprite.BirthRoll != null || sprite.UsesStationaryTrail && sprite.Ray is { RandomDirection: true }
                 ? source.BirthRotation : new(angles),
             TexturePath = sprite.Texture, Texture = image,
             Material = image != null && (sprite.AnchoredTrailLimit == 0 || image == source.Texture) ? source.Material : new(),

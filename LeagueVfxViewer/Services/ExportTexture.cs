@@ -1,4 +1,5 @@
 using LeagueVfxViewer.Source2;
+using System.Numerics;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
 using System.Windows.Media;
@@ -44,6 +45,77 @@ internal static class ExportTexture
 
     internal static float Decode(byte value) => Linear[value];
     internal static byte Encode(float value) => Srgb[(int)MathF.Round(Math.Clamp(value, 0, 1) * 65535)];
+
+    // One frame at a time, after the rope's UVs, masks and blend encoding have
+    // been baked. V repeats along the path, U stops at the two ribbon edges.
+    internal static ParticleTextureData FilterTrail(ParticleTextureData frame, bool straightAlpha, bool repeatV)
+    {
+        var (width, height, pixels) = frame;
+        var result = new byte[pixels.Length];
+        var row = new Vector4[width + 4];
+        var rows = new Vector4[5 * width];
+        int Row(int y) => repeatV ? (y % height + height) % height : Math.Clamp(y, 0, height - 1);
+
+        // Separable five-tap Gaussian approximation (sigma about one texel).
+        // Keep five scanlines so memory use stays bounded on large animations.
+        static Vector4 Blur(Vector4 a, Vector4 b, Vector4 c, Vector4 d, Vector4 e) =>
+            ((a + e) + (b + d) * 4 + c * 6) * (1f / 16);
+
+        for (int y = -2; y < height + 2; y++)
+        {
+            int input = Row(y) * width * 4;
+            for (int x = 0; x < width; x++, input += 4)
+            {
+                var rgb = new Vector3(Decode(pixels[input]), Decode(pixels[input + 1]), Decode(pixels[input + 2]));
+                float alpha = pixels[input + 3] / 255f;
+                row[x + 2] = new(straightAlpha ? rgb * alpha : rgb, alpha);
+            }
+            row[0] = row[1] = row[2];
+            row[^1] = row[^2] = row[^3];
+            int last = (y + 2) % 5 * width;
+            for (int x = 0; x < width; x++)
+                rows[last + x] = Blur(row[x], row[x + 1], row[x + 2], row[x + 3], row[x + 4]);
+            if (y < 2) continue;
+
+            int a = (y - 2) % 5 * width, b = (y - 1) % 5 * width;
+            int c = y % 5 * width, d = (y + 1) % 5 * width;
+            int output = (y - 2) * width * 4;
+            for (int x = 0; x < width; x++, output += 4)
+            {
+                var color = Blur(rows[a + x], rows[b + x], rows[c + x], rows[d + x], rows[last + x]);
+                float gain = straightAlpha && color.W > 0 ? 1 / color.W : 1;
+                result[output] = Encode(color.X * gain);
+                result[output + 1] = Encode(color.Y * gain);
+                result[output + 2] = Encode(color.Z * gain);
+                result[output + 3] = (byte)MathF.Round(color.W * 255);
+            }
+        }
+
+        // Extend color one texel under transparent edges for mip filtering.
+        // Alpha stays unchanged, so padded pixels cannot propagate farther.
+        // Additive and premultiplied RGB must remain dark at zero coverage.
+        if (straightAlpha)
+        {
+            for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int i = (y * width + x) * 4;
+                if (result[i + 3] != 0) continue;
+                int best = i;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    int start = Row(y + dy) * width;
+                    for (int u = Math.Max(0, x - 1); u <= Math.Min(width - 1, x + 1); u++)
+                    {
+                        int j = (start + u) * 4;
+                        if (result[j + 3] > result[best + 3]) best = j;
+                    }
+                }
+                if (best != i) Array.Copy(result, best, result, i, 3);
+            }
+        }
+        return new(width, height, result);
+    }
 
     // Encode opacity in the light contributed by additive sprites. For a
     // glow stored as white RGB with an alpha mask, make the baked result

@@ -20,6 +20,7 @@ public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vecto
           m_InputValue = {{Sprite.AgeCurve(Keys.Select(k => (k.Time, k.Scale[i])).ToArray())}} },
         """));
     public bool ScaleFromRadius { get; init; }
+    public bool AlignToHeading { get; init; }
     private (float Min, float Max)? BirthYaw => YawSpeed ??
         (RotationKeys.Count == 0 && Rotation.Count == 3 && Rotation[1].Min != Rotation[1].Max ? Rotation[1] : null);
 
@@ -72,7 +73,7 @@ public sealed record ModelRenderer(string Path, IReadOnlyList<(float Time, Vecto
             _class = "C_OP_RenderModels"
             m_ModelList = [ { m_model = resource:"{{Path}}" m_flRelativeProbabilityOfSpawn = 1 } ]
             m_bIgnoreRadius = true
-            m_bIgnoreNormal = true
+            {{(AlignToHeading ? "m_bIgnoreNormal = false m_bOrientZ = false" : "m_bIgnoreNormal = true")}}
             m_bCenterOffset = false
             m_bLocalScale = true
             m_bDisableShadows = true
@@ -107,6 +108,7 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
     public bool Premultiplied { get; init; }
     public (float Start, float End)? ReleaseWindow { get; init; }
     public bool GroundHeading { get; init; }
+    public bool InvertHeadingRoll { get; init; }
     public bool RadialHeading { get; init; }
     public bool LocalPlacement { get; init; }
     public bool FollowRotation { get; init; }
@@ -430,11 +432,25 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                         m_nOrientationType = "{{Orientation}}"
             """;
         if (Ribbon)
-            renderer = """
+        {
+            if (TrackTurns) initializers += ",\n" + TurnWidth;
+            if (TrackRibbonCutoff)
+            {
+                initializers += ",\n" + RibbonBirth;
+                operators += ",\n" + RibbonFade();
+            }
+            // Source tessellates between live points. It does not implement
+            // League's moving average or its turn-dependent width limit.
+            var (min, max) = RibbonSmoothing switch { 2 => (6, 32), 1 => (4, 24), _ => (2, 8) };
+            renderer = $$"""
                 _class = "C_OP_RenderRopes"
-                m_nMinTesselation = 1 m_nMaxTesselation = 4
+                m_nMinTesselation = {{min}} m_nMaxTesselation = {{max}}
+                m_flTessScale = 1
+                m_bReverseOrder = {{(RibbonSmoothing == 2 ? "false" : "true")}}
                 m_bClosedLoop = false
+                {{RibbonCoordinates()}}
                 """ + (Normal == null ? "" : "\nm_nOrientationType = \"PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL\" m_nVectorFieldForOrientation = 21");
+        }
         else if (Endpoint is int cp)
         {
             // The moving particle is one endpoint. The other follows the target
@@ -549,8 +565,11 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                       m_InputValue = {{Curve(BirthSpinFactors, """m_nType = "PF_TYPE_COLLECTION_AGE" """)}} }
                     """;
             if (RollKeys.Count == 0) operators += ",\n" + """{ _class = "C_OP_SpinUpdate" }""";
-            renderer += "\nm_flRollScale = 1";
+            if (!InvertHeadingRoll) renderer += "\nm_flRollScale = 1";
         }
+        // Convert CP yaw to the sprite's roll convention exactly once, after
+        // either the birth initializer or the continuous heading operator.
+        if (InvertHeadingRoll) renderer += "\nm_flRollScale = -1";
         if (RollKeys.Count > 0)
             operators += ",\n" + $$"""
                 { _class = "C_OP_SetFloat" m_nOutputField = 4 m_nSetMethod = "PARTICLE_SET_ADD_TO_INITIAL_VALUE"
@@ -563,7 +582,14 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                 { _class = "C_OP_SetFloat" m_nOutputField = 4 m_nSetMethod = "PARTICLE_SET_ADD_TO_CURRENT_VALUE"
                   m_InputValue = { m_nType = "PF_TYPE_PARTICLE_FLOAT" m_nScalarAttribute = 5 } }
                 """;
-        if (VelocityNormal || NormalKeys.Count != 0)
+        if (Model is { AlignToHeading: true })
+        {
+            const string heading = """{ m_nType = "PVEC_TYPE_CP_RELATIVE_DIR" m_nControlPoint = 0 m_vCPRelativeDir = [ 1, 0, 0 ] }""";
+            initializers += ",\n" + $$"""{ _class = "C_INIT_InitVec" m_nOutputField = 21 m_bNormalizedOutput = true m_InputValue = {{heading}} }""";
+            if (FollowRotation)
+                operators += ",\n" + $$"""{ _class = "C_OP_SetVec" m_nOutputField = 21 m_bNormalizedOutput = true m_InputValue = {{heading}} }""";
+        }
+        else if (VelocityNormal || NormalKeys.Count != 0)
         {
             string Axis(int i) => AgeCurve(NormalKeys.Select(k => (k.Time, k.Normal[i])).ToArray());
             var input = VelocityNormal ? """{ m_nType = "PVEC_TYPE_PARTICLE_VELOCITY" }""" : $$"""
@@ -625,7 +651,7 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
             """ : "";
         var renderFields = Model?.Fields() ?? $$"""
                         {{renderer}}
-                        m_nOutputBlendMode = "PARTICLE_OUTPUT_BLEND_MODE_{{(Premultiplied ? "BLEND_ADD" : Additive ? "ADD" : "ALPHA")}}"
+                        m_nOutputBlendMode = "PARTICLE_OUTPUT_BLEND_MODE_{{OutputBlend}}"{{TrailAlphaScale}}
                         {{alpha}}
                         {{heat}}
                         {{(Refraction > 0 ? FormattableString.Invariant($"m_bRefract = true m_bRefractSolid = false m_bRefract2Passes = false m_flRefractAmount = {Refraction:R}") : "")}}
@@ -662,7 +688,7 @@ public sealed partial record Sprite(SpawnDistribution Spawn, Vector3 Gravity, Ve
                     {{ScaleOperator(7, AlphaKeys)}}
                     {{TintOperator()}}{{operators}}
                 ]
-                {{Spawn.PreEmission(UsesStationaryTrail && Ray is { HasSampledAxis: false }, NativeRing)}}{{forces}}m_Renderers = [
+                {{Spawn.PreEmission(UsesStationaryTrail && Ray is { HasSampledAxis: false }, NativeRing, RibbonTracking())}}{{forces}}m_Renderers = [
                     {{renderers}}
                 ]
             """);

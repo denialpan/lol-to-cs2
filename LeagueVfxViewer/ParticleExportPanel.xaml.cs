@@ -13,6 +13,7 @@ public partial class ParticleExportPanel : UserControl
 {
     private ParticleSystemDefinition? _root;
     private ParticleExport? _package;
+    private TrailPreviewMotion? _trailMotion;
     private ResourceCompiler? _compiler;
     private readonly ParticleExportQueue? _queue;
     private QueuedSystem? _candidate;
@@ -27,6 +28,10 @@ public partial class ParticleExportPanel : UserControl
     {
         prefs.Approximate = Approximate;
         prefs.ExportChildren = WithChildren;
+        prefs.ExportTrailMotion = ExportTrailMotion.IsChecked == true;
+        prefs.TrailBlend = (TrailBlendMode)TrailBlend.SelectedIndex;
+        prefs.RibbonOrientation = (TrailOrientation)RibbonOrientation.SelectedIndex;
+        prefs.NarrowTrailTurns = NarrowTrailTurns.IsChecked == true;
         prefs.Textures = Textures.IsChecked == true;
         prefs.Models = Models.IsChecked == true;
         prefs.Blend = TranslucentModels.IsChecked == true;
@@ -67,6 +72,10 @@ public partial class ParticleExportPanel : UserControl
             Mode.SelectedIndex = preferences.Approximate ? 1 : 0;
             Textures.IsChecked = preferences.Textures;
             Models.IsChecked = preferences.Models;
+            ExportTrailMotion.IsChecked = preferences.ExportTrailMotion;
+            TrailBlend.SelectedIndex = (int)preferences.TrailBlend;
+            RibbonOrientation.SelectedIndex = (int)preferences.RibbonOrientation;
+            NarrowTrailTurns.IsChecked = preferences.NarrowTrailTurns;
             TranslucentModels.IsChecked = preferences.Blend;
             Scale.Text = preferences.Scale.ToString(System.Globalization.CultureInfo.CurrentCulture);
             DurationScale.Text = preferences.Duration.ToString(System.Globalization.CultureInfo.CurrentCulture);
@@ -78,6 +87,10 @@ public partial class ParticleExportPanel : UserControl
         Textures.Checked += (_, _) => RefreshPackage();
         Textures.Unchecked += (_, _) => RefreshPackage();
         Models.Click += (_, _) => RefreshPackage();
+        ExportTrailMotion.Click += (_, _) => RefreshPackage(notifyPreview: false);
+        TrailBlend.SelectionChanged += (_, _) => RefreshPackage(notifyPreview: false);
+        RibbonOrientation.SelectionChanged += (_, _) => RefreshPackage();
+        NarrowTrailTurns.Click += (_, _) => RefreshPackage();
         TranslucentModels.Click += (_, _) => RefreshPackage();
         SelectionHistory.Current.Attach(FilePicker, () => "export/" + _root?.Name);
         Destination.ItemsSource = SelectionHistory.Current.Get("addons").Where(Directory.Exists).ToArray();
@@ -101,6 +114,20 @@ public partial class ParticleExportPanel : UserControl
     internal ParticleSystemDefinition? Simulation => _package?.Preview;
     internal float Duration => _package?.DurationScale ?? 1;
     internal bool WithChildren => Children.IsChecked == true;
+
+    internal void SetTrailPreview(TrailPath path, int radius, int speed, TrailForwardAxis axis)
+    {
+        TrailPreviewMotion? motion = path == TrailPath.Stationary ? null : new(path == TrailPath.Square, radius, speed)
+        {
+            YForward = axis == TrailForwardAxis.Auto ? null : axis == TrailForwardAxis.Y
+        };
+        if (_trailMotion == motion) return;
+        _trailMotion = motion;
+        ExportTrailMotion.IsEnabled = motion != null;
+        ExportTrailMotion.Content = motion == null ? "Include trail preview motion" :
+            $"Include {path.ToString().ToLowerInvariant()} motion ({radius} units, {speed}°/s)";
+        if (ExportTrailMotion.IsChecked == true && _root != null) RefreshPackage(notifyPreview: false);
+    }
 
     internal void SelectSystem(ParticleSystemDefinition? root, QueuedSystem? candidate = null)
     {
@@ -193,10 +220,11 @@ public partial class ParticleExportPanel : UserControl
         finally { SetBusy(false); }
     }
 
-    private sealed record Settings(bool Children, float Scale, string Addon, bool Textures, float Duration, bool Models, bool Blend)
+    private sealed record Settings(bool Children, float Scale, string Addon, bool Textures, float Duration, bool Models, bool Blend,
+        TrailPreviewMotion? Motion, TrailBlendMode TrailBlend, TrailOrientation Orientation, bool NarrowTurns)
     {
         public ParticleExport Build(ParticleSystemDefinition system) =>
-            ParticleExport.Build(system, Children, Scale, Addon, Textures, Duration, Models, Blend);
+            ParticleExport.Build(system, Children, Scale, Addon, Textures, Duration, Models, Blend, Motion, TrailBlend, Orientation, NarrowTurns);
     }
 
     private Settings ReadSettings()
@@ -209,10 +237,11 @@ public partial class ParticleExportPanel : UserControl
             throw new ArgumentException("Enter a numeric duration multiplier.");
         ParticleExport.ValidateOptions(scale, duration, Addon);
         return new(WithChildren, scale, Addon, Textures.IsChecked == true, duration,
-            Models.IsChecked == true, TranslucentModels.IsChecked == true);
+            Models.IsChecked == true, TranslucentModels.IsChecked == true, ExportTrailMotion.IsChecked == true ? _trailMotion : null,
+            (TrailBlendMode)TrailBlend.SelectedIndex, (TrailOrientation)RibbonOrientation.SelectedIndex, NarrowTrailTurns.IsChecked == true);
     }
 
-    private void RefreshPackage()
+    private void RefreshPackage(bool notifyPreview = true)
     {
         var selected = FilePicker.SelectedItem as string ?? _restoreFile;
         ClearButton.IsEnabled = LeagueCleanup.IsContentAddon(Addon);
@@ -262,7 +291,7 @@ public partial class ParticleExportPanel : UserControl
             Status.Text = QueueTab.IsSelected ? QueueStatus : _individualStatus;
         }
         finally { UpdateQueue(); }
-        if (Approximate) PreviewChanged?.Invoke();
+        if (notifyPreview && Approximate) PreviewChanged?.Invoke();
     }
 
     private void SelectFile(object sender, SelectionChangedEventArgs args)

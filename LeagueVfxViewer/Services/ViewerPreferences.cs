@@ -1,5 +1,7 @@
 ﻿using System.IO;
 using System.Text.Json;
+using LeagueVfxViewer.Models;
+using LeagueVfxViewer.Source2;
 
 namespace LeagueVfxViewer.Services;
 
@@ -32,12 +34,20 @@ public sealed class ViewerPreferences
     public bool PlayChildren { get; set; } = true;
     public bool Repeat { get; set; }
     public int ParticleSpeed { get; set; } = 2;
+    public TrailPath TrailMotion { get; set; }
+    public TrailForwardAxis TrailAxis { get; set; }
+    public int TrailSpeed { get; set; } = 180;
+    public int TrailRadius { get; set; } = 200;
     public bool PlayParticleSound { get; set; }
     public int? ParticleVolume { get; set; }
     public Dictionary<string, ParticleSoundChoice>? ParticleSounds { get; set; }
     public bool ExportOpen { get; set; } = true;
     public bool Approximate { get; set; }
     public bool ExportChildren { get; set; } = true;
+    public bool ExportTrailMotion { get; set; }
+    public TrailBlendMode TrailBlend { get; set; }
+    public TrailOrientation RibbonOrientation { get; set; }
+    public bool NarrowTrailTurns { get; set; }
     public bool Textures { get; set; } = true;
     public bool Models { get; set; }
     public bool Blend { get; set; } = true;
@@ -61,6 +71,12 @@ public sealed class ViewerPreferences
             var prefs = JsonSerializer.Deserialize<ViewerPreferences>(File.ReadAllText(path)) ?? new();
             if (prefs.ModelSpeed is < 0 or > 3) prefs.ModelSpeed = 2;
             if (prefs.ParticleSpeed is < 0 or > 3) prefs.ParticleSpeed = 2;
+            if (!Enum.IsDefined(prefs.TrailMotion)) prefs.TrailMotion = TrailPath.Stationary;
+            if (!Enum.IsDefined(prefs.TrailAxis)) prefs.TrailAxis = TrailForwardAxis.Auto;
+            if (!Enum.IsDefined(prefs.TrailBlend)) prefs.TrailBlend = TrailBlendMode.Original;
+            if (!Enum.IsDefined(prefs.RibbonOrientation)) prefs.RibbonOrientation = TrailOrientation.Original;
+            if (prefs.TrailSpeed is < 15 or > 720) prefs.TrailSpeed = 180;
+            if (prefs.TrailRadius is < 10 or > 1000) prefs.TrailRadius = 200;
             if (prefs.Scale is <= 0 or > 100) prefs.Scale = 1;
             if (prefs.Duration is < .25f or > 4) prefs.Duration = 1;
             if (!Directory.Exists(prefs.Install)) prefs.Install = null;

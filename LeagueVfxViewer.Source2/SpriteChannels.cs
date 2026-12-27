@@ -13,6 +13,11 @@ public sealed record Distribution(IReadOnlyList<(float Time, float Scale)> Keys)
 public sealed partial record Sprite
 {
     public bool Ribbon { get; init; }
+    public int RibbonSmoothing { get; init; }
+    public float RibbonRepeat { get; init; }
+    public bool RibbonWake { get; init; }
+    public float RibbonCutoff { get; init; }
+    public int RibbonPointLimit { get; init; }
     public int? Endpoint { get; init; }
     public float BindStrength { get; init; } = 1;
     public bool TintRelative { get; init; }

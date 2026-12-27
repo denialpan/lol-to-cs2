@@ -37,6 +37,8 @@ internal sealed record BirthAspect(Vector3 Envelope, Vector3[] Sizes, (float Tim
 // Generate frames on demand so browsing a large effect doesn't allocate every sheet.
 internal sealed class ParticleSheet(ParticleEmitterDefinition source, float lifetime, bool additive, bool animated, bool aspect = false, bool subtract = false, bool bakeRoll = false, bool anchored = false, bool alignForward = false, float uprightSpan = 0, BirthAspect? growth = null)
 {
+    internal bool Rope { get; init; }
+
     // Birth size follows the emitter clock. A particle keeps its birth aspect
     // while the separate lifetime curve stretches and narrows the card.
     internal static BirthAspect? BirthGrowth(ParticleEmitterDefinition e, Emission timing)
@@ -156,6 +158,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
     public bool BirthSweep { get; init; }
     public int MirrorVariants { get; init; }
     public int VerticalSign { get; init; }
+    public int WaveSide { get; init; }
     public bool ClockwiseMesh { get; init; }
     internal ModelUvLayout? ModelUv { get; private init; }
 
@@ -295,7 +298,7 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
                 if (projected) width = height = Math.Min(width, height);
             }
         }
-        if (alignForward) (width, height) = (height, width);
+        if (alignForward || Rope) (width, height) = (height, width);
         var bytes = new byte[width * height * 4];
         // Empty frame borders must stay neutral when the renderer filters
         // normal vectors across the edge of a growing or rotated card.
@@ -399,6 +402,9 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
         var rampColor = !omitLookup && m.Mult?.Image == null && m.Lookup?.Image is {} palette
             ? Sample(palette, lookup, 2, 0, Vector2.One) : Vector4.One;
         var tint = subtract ? source.BirthColor.Evaluate(0, Vector4.Lerp) * source.Color.Evaluate(age, Vector4.Lerp) : Vector4.One;
+        var tile = Rope && source.Trail != null ? source.Trail.Tiling.Evaluate(0, Vector3.Lerp) : Vector3.UnitX;
+        float span = tile.Y > 0 ? Math.Abs(source.BirthScale.Constant.X * source.Scale.Evaluate(age, Vector3.Lerp).X) / tile.Y
+            : tile.Y < 0 ? -tile.Y : 1;
         for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++)
         {
@@ -406,6 +412,9 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             // rotate together, without resampling or a second sprite roll.
             var pixel = ClockwiseMesh ? (height - 1 - x) * width + y : y * width + x;
             var uv = projection?.Uv[pixel] ?? new Vector2(((mirror ? width - 1 - x : x) + .5f)/width, (y+.5f)/height);
+            // Source ropes advance in V. League advances in U and centers V across the width.
+            if (Rope)
+                uv = new(tile.X > 0 ? uv.Y : 0, .5f + (uv.X - .5f) * span);
             // SCB coordinates already address the whole texture. Match the
             // preview's conversion to cell coordinates before UV transforms.
             if (ModelUv is { } layout) uv = layout.ToSource(uv) * grid - new Vector2(frame % grid.X, MathF.Floor(frame / grid.X));
@@ -413,6 +422,9 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             if (aspect || debris)
             {
                 var local = uv - new Vector2(.5f);
+                // World-Z sprite up follows CP0 forward. Map source U to the
+                // rear and V across the path, mirrored for the opposite wave.
+                if (WaveSide != 0) local = new(local.Y, WaveSide * local.X);
                 if (sideways != 0) local.X -= sideways / (2 * extent);
                 if (anchored)
                 {
@@ -486,6 +498,9 @@ internal sealed class ParticleSheet(ParticleEmitterDefinition source, float life
             for (int c = 0; c < 3; c++) bytes[offset+c] = ExportTexture.Encode(color[c] * coverage);
             bytes[offset+3] = (byte)Math.Clamp(MathF.Round(color.W * 255), 0, 255);
         }
-        return new ParticleTextureData(width, height, bytes);
+        var frameImage = new ParticleTextureData(width, height, bytes);
+        if (!Rope || source.IsDistortion) return frameImage;
+        bool straightAlpha = !additive && source.BlendMode is not (ParticleBlendMode.Add or ParticleBlendMode.PremultipliedAlpha);
+        return ExportTexture.FilterTrail(frameImage, straightAlpha, tile.X > 0);
     }
 }

@@ -22,6 +22,29 @@
                           IsEnabled="{Binding IsChecked, ElementName=Textures}"
                           ToolTip="Experimental 3D export for compatible animated meshes. Other layers use sprites."/>
             </WrapPanel>
+            <CheckBox x:Name="ExportTrailMotion" Content="Include trail preview motion" Margin="0,0,0,8"
+                      IsEnabled="False" ToolTipService.ShowOnDisabled="True"
+                      ToolTip="Choose Circle or Square in the preview. Moves CP0 in main.vpcf using the selected radius and speed. Applies only to trail systems, including queued exports."/>
+            <WrapPanel Margin="0,0,0,8">
+                <TextBlock Text="Trail blend" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                <ComboBox x:Name="TrailBlend" SelectedIndex="0" AutomationProperties.Name="Trail blend"
+                          ToolTip="Applies to exported ribbons in single and queued exports, with or without preview motion.">
+                    <ComboBoxItem Content="Original" ToolTip="Keep each layer's authored blend."/>
+                    <ComboBoxItem Content="Lighten" ToolTip="Use Source 2 Lighten to limit brightening at overlaps. Colors may change."/>
+                    <ComboBoxItem Content="Reduced accumulation" ToolTip="Halve renderer alpha across the whole ribbon, including single segments."/>
+                </ComboBox>
+            </WrapPanel>
+            <WrapPanel Margin="0,0,0,8">
+                <TextBlock Text="Trail orientation" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                <ComboBox x:Name="RibbonOrientation" SelectedIndex="0" AutomationProperties.Name="Trail orientation"
+                          ToolTip="Set the orientation of all exported ribbons, including queued exports.">
+                    <ComboBoxItem Content="Original" ToolTip="Keep each layer's authored orientation."/>
+                    <ComboBoxItem Content="Camera-facing" ToolTip="Face all ribbons toward the camera."/>
+                    <ComboBoxItem Content="World-aligned" ToolTip="Use world Z as the normal. Horizontal trails appear thin from the side."/>
+                </ComboBox>
+            </WrapPanel>
+            <CheckBox x:Name="NarrowTrailTurns" Content="Narrow trails at sharp turns" Margin="0,0,0,8"
+                      ToolTip="Reduce new point widths by up to 35% at sharp turns of CP0. Uses CP3 and CP6–8. Skips particle-driven trails."/>
             <CheckBox x:Name="TranslucentModels" Content="Blend overlapping meshes" IsChecked="True"
                       Margin="0,0,0,8" IsEnabled="{Binding IsChecked, ElementName=Textures}"
                       Visibility="{Binding IsChecked, ElementName=Models, Converter={StaticResource BoolVisibility}}"

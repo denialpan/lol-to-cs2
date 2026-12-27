@@ -129,11 +129,19 @@ internal static class VfxBinParser
         var period = Math.Max(0, ReadFloat(Find(properties, "period"), 0).Constant);
         var geometry = FirstStruct(Find(properties, "primitive"));
         var primitive = geometry?.ClassHash;
+        var trail = geometry == null ? null : FirstStruct(Find(geometry.Properties, "mTrail"))?.Properties;
         var mesh = primitive == 0x8594e839 ? FirstStruct(Find(geometry!.Properties, "mMesh")) : null;
         var distortion = FirstStruct(Find(properties, "distortionDefinition"));
         var result = new ParticleEmitterDefinition
         {
             SourcePrimitiveHash = primitive,
+            Trail = ResolvePrimitive(primitive) != ParticlePrimitive.Trail ? null : new TrailSettings(
+                primitive == Fnv1a.HashLower("VfxPrimitiveArbitraryTrail"),
+                ReadInt(trail?.GetValueOrDefault(Fnv1a.HashLower("mSmoothingMode")), 0),
+                ReadInt(trail?.GetValueOrDefault(Fnv1a.HashLower("mMode")), 0) != 0,
+                ReadFloat(trail?.GetValueOrDefault(Fnv1a.HashLower("mCutoff")), 0).Constant,
+                ReadInt(trail?.GetValueOrDefault(Fnv1a.HashLower("mMaxAddedPerFrame")), 0),
+                ReadVector3(trail?.GetValueOrDefault(Fnv1a.HashLower("mBirthTilingSize")), Vector3.Zero)),
             Name = name,
             MeshPath = ReadString(mesh?.Properties.GetValueOrDefault(0xd467e8c0)),
             IsDistortion = distortion is { ClassHash: not 0 },

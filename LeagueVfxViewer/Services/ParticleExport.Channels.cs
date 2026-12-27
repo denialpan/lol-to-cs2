@@ -154,7 +154,7 @@ public sealed partial class ParticleExport
         bool mapRoll, int axis, bool randomTint, bool randomColor)
     {
         var ribbon = Ribbon(e, timing);
-        if (ribbon && ParticleAudit.SourceType(e) == "ArbitraryTrail")
+        if (ribbon && (e.Trail?.Arbitrary ?? ParticleAudit.SourceType(e) == "ArbitraryTrail"))
         {
             var r = e.BirthRotation.Evaluate(0, Vector3.Lerp) * (MathF.PI / 180);
             var n = Vector3.Transform(Vector3.UnitZ, Quaternion.CreateFromYawPitchRoll(r.Y, r.X, r.Z));
@@ -163,6 +163,11 @@ public sealed partial class ParticleExport
         sprite = sprite with
         {
             Ribbon = ribbon,
+            RibbonSmoothing = e.Trail?.Smoothing ?? 0,
+            RibbonRepeat = (e.Trail?.Tiling.Evaluate(0, Vector3.Lerp).X ?? 0) * scale,
+            RibbonWake = e.Trail?.Wake == true,
+            RibbonCutoff = (e.Trail?.Cutoff ?? 0) * scale,
+            RibbonPointLimit = e.Trail?.MaxAddedPerFrame ?? 0,
             Endpoint = e.Primitive == ParticlePrimitive.Beam ? 1 : e.Primitive == ParticlePrimitive.Trail && !ribbon ? 0 : null,
             BindStrength = sprite.FollowOrigin ? e.BindWeight.Evaluate(0, float.Lerp) : 1,
             TintRelative = randomTint

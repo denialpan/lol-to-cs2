@@ -74,6 +74,31 @@
                 <CheckBox x:Name="IncludeChildren" Content="Play children" IsChecked="True" Click="ChildrenChanged" Margin="14,0,0,0"/>
                 <CheckBox x:Name="Loop" Content="Repeat every 5 s" Click="LoopChanged" Margin="14,0,0,0"/>
             </WrapPanel>
+            <DockPanel x:Name="TrailControls" Margin="0,0,0,8" IsEnabled="False"
+                       ToolTipService.ShowOnDisabled="True"
+                       ToolTip="Select a trail to preview movement around the origin. Moving paths extend trail emission for testing.">
+                <Label Content="_Trail path" Target="{Binding ElementName=TrailMotion}" Padding="0,0,6,0" VerticalAlignment="Center"/>
+                <ComboBox x:Name="TrailMotion" Width="98" AutomationProperties.Name="Trail preview path"/>
+                <Label Content="_Forward" Target="{Binding ElementName=TrailAxis}" Margin="12,0,6,0" Padding="0" VerticalAlignment="Center"/>
+                <ComboBox x:Name="TrailAxis" Width="68" AutomationProperties.Name="Trail forward axis"
+                          ToolTip="Choose the local axis that points along the path. Auto uses Y unless a rear mesh is already pitched onto Z."/>
+                <Label Content="_Rotation speed" Target="{Binding ElementName=TrailSpeed}" Margin="12,0,6,0" Padding="0" VerticalAlignment="Center"/>
+                <TextBlock DockPanel.Dock="Right" Width="62" TextAlignment="Right" VerticalAlignment="Center"
+                           Text="{Binding ElementName=TrailSpeed, Path=Value, StringFormat={}{0:0}°/s}"/>
+                <Slider x:Name="TrailSpeed" Minimum="15" Maximum="720" TickFrequency="15" IsSnapToTickEnabled="True"
+                        SmallChange="15" LargeChange="90" VerticalAlignment="Center" AutoToolTipPlacement="TopLeft"
+                        AutomationProperties.Name="Trail rotation speed in degrees per simulation second"
+                        ToolTip="360 degrees is one lap. Playback speed also affects movement."/>
+            </DockPanel>
+            <DockPanel Margin="0,0,0,8" IsEnabled="{Binding ElementName=TrailSpeed, Path=IsEnabled}"
+                       ToolTip="Distance from the origin to the circle or to the midpoint of each square edge, in League units.">
+                <Label Content="Trail ra_dius" Target="{Binding ElementName=TrailRadius}" Padding="0,0,8,0" VerticalAlignment="Center"/>
+                <TextBlock DockPanel.Dock="Right" Width="80" TextAlignment="Right" VerticalAlignment="Center"
+                           Text="{Binding ElementName=TrailRadius, Path=Value, StringFormat={}{0:0} units}"/>
+                <Slider x:Name="TrailRadius" Minimum="10" Maximum="1000" TickFrequency="10" IsSnapToTickEnabled="True"
+                        SmallChange="10" LargeChange="100" VerticalAlignment="Center" AutoToolTipPlacement="TopLeft"
+                        AutomationProperties.Name="Trail radius in League units"/>
+            </DockPanel>
             <DockPanel Margin="0,0,0,6">
                 <CheckBox x:Name="PlaySound" Content="Play associated sound" Click="ToggleSound" Margin="0,0,10,0"/>
                 <TextBlock x:Name="SoundStatus" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"

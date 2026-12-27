@@ -32,6 +32,10 @@ public partial class ParticleViewer : UserControl
         prefs.PlayChildren = IncludeChildren.IsChecked == true;
         prefs.Repeat = Loop.IsChecked == true;
         prefs.ParticleSpeed = Speed.SelectedIndex;
+        prefs.TrailMotion = (TrailPath)TrailMotion.SelectedItem;
+        prefs.TrailAxis = (TrailForwardAxis)TrailAxis.SelectedItem;
+        prefs.TrailSpeed = (int)TrailSpeed.Value;
+        prefs.TrailRadius = (int)TrailRadius.Value;
         prefs.PlayParticleSound = PlaySound.IsChecked == true;
         prefs.ParticleVolume = (int)SoundVolume.Value;
         prefs.ParticleSounds = _soundChoices;
@@ -81,6 +85,33 @@ public partial class ParticleViewer : UserControl
         Viewport.CenterParticleView();
         Speed.ItemsSource = new[] { "0.25x", "0.5x", "1x", "2x" };
         Speed.SelectedIndex = preferences?.ParticleSpeed ?? 2;
+        TrailMotion.ItemsSource = Enum.GetValues<TrailPath>();
+        TrailMotion.SelectedItem = preferences?.TrailMotion ?? TrailPath.Stationary;
+        TrailAxis.ItemsSource = Enum.GetValues<TrailForwardAxis>();
+        TrailAxis.SelectedItem = preferences?.TrailAxis ?? TrailForwardAxis.Auto;
+        TrailSpeed.Value = preferences?.TrailSpeed ?? 180;
+        TrailRadius.Value = preferences?.TrailRadius ?? 200;
+        void SyncTrailExport() => _export.SetTrailPreview((TrailPath)TrailMotion.SelectedItem, (int)TrailRadius.Value,
+            (int)TrailSpeed.Value, (TrailForwardAxis)TrailAxis.SelectedItem);
+        SyncTrailExport();
+        TrailMotion.SelectionChanged += TrailSettingChanged;
+        TrailAxis.SelectionChanged += TrailSettingChanged;
+        void TrailSettingChanged(object sender, SelectionChangedEventArgs args)
+        {
+            ApplyTrailMotion();
+            SyncTrailExport();
+            if (_playing != null) RestartPlayback();
+        }
+        foreach (var slider in new[] { TrailSpeed, TrailRadius })
+        {
+            slider.ValueChanged += (_, _) =>
+            {
+                ApplyTrailMotion();
+                // Keep live dragging cheap even for effects with large animated sheets.
+                if (!slider.IsMouseCaptureWithin) SyncTrailExport();
+            };
+            slider.LostMouseCapture += (_, _) => SyncTrailExport();
+        }
         SelectionHistory.Current.Attach(Archives, "archives", item => ((ArchiveInfo)item).RelativePath,
             item => ((ArchiveInfo)item).LibraryLabel);
         Archives.ItemsSource = archives;
@@ -271,6 +302,7 @@ public partial class ParticleViewer : UserControl
         ClearSound();
         Hierarchy.Items.Clear();
         _playing = null;
+        TrailControls.IsEnabled = false;
         _export.SelectSystem(null);
         Source2Button.IsEnabled = false;
         Viewport.ClearParticles();
@@ -333,12 +365,14 @@ public partial class ParticleViewer : UserControl
         var node = new TreeViewItem { Header = system.DisplayName, Tag = system,
             ContextMenu = Controls.ParticleNameMenu.Create(system.Name) };
         if (!visited.Add(system.PathHash)) return node;
+        var trailAxis = system.InferTrailAxis();
         foreach (var emitter in system.Emitters.OrderByDescending(e => e.Children.Length))
         {
             var branch = new TreeViewItem
             {
                 Header = emitter.DisplayName, ToolTip = emitter.Details, IsExpanded = emitter.Children.Length > 0,
-                Tag = new ParticleSystemDefinition(emitter.Name, system.PathHash, [emitter]) { SoundEvents = system.SoundEvents }
+                Tag = new ParticleSystemDefinition(emitter.Name, system.PathHash, [emitter])
+                    { SoundEvents = system.SoundEvents, ParentTrailAxis = trailAxis }
             };
             foreach (var child in emitter.Children)
             {
@@ -385,8 +419,9 @@ public partial class ParticleViewer : UserControl
         if (_playing == null) return;
         var approximate = ShowApproximation;
         IncludeChildren.IsEnabled = !approximate;
-        Viewport.SetParticleChildren(approximate ? _export!.WithChildren : IncludeChildren.IsChecked == true);
-        Viewport.SetParticleSystem(approximate ? _export!.Simulation : _playing, resetView: false);
+        var system = approximate ? _export!.Simulation : _playing;
+        ConfigureEmitters(system, approximate ? _export!.WithChildren : IncludeChildren.IsChecked == true);
+        Viewport.SetParticleSystem(system, resetView: false);
         Viewport.SetParticlesPaused(_paused || _soundLoad != null);
         ApplySpeed();
     }
@@ -429,9 +464,26 @@ public partial class ParticleViewer : UserControl
         catch (System.Runtime.InteropServices.COMException ex) { SoundStatus.Text = ex.Message; }
     }
 
+    private void ConfigureEmitters(ParticleSystemDefinition? system, bool children)
+    {
+        Viewport.SetParticleChildren(children);
+        TrailControls.IsEnabled = system != null && (children ? system.AllEmitters() : system.Emitters)
+            .Any(e => !e.Disabled && e.ViewerEnabled && e.Primitive == ParticlePrimitive.Trail);
+        ApplyTrailMotion();
+    }
+
+    private void ApplyTrailMotion()
+    {
+        var path = TrailControls.IsEnabled && TrailMotion.SelectedItem is TrailPath selected
+            ? selected : TrailPath.Stationary;
+        TrailSpeed.IsEnabled = path != TrailPath.Stationary;
+        TrailAxis.IsEnabled = path != TrailPath.Stationary;
+        Viewport.SetTrailMotion(path, (float)TrailSpeed.Value, (TrailForwardAxis)TrailAxis.SelectedItem, (float)TrailRadius.Value);
+    }
+
     private void ChildrenChanged(object sender, RoutedEventArgs args)
     {
-        Viewport.SetParticleChildren(IncludeChildren.IsChecked == true);
+        ConfigureEmitters(_playing, IncludeChildren.IsChecked == true);
         if (_playing != null) Restart(sender,args);
     }
 
